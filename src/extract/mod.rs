@@ -15,7 +15,7 @@ mod rust;
 pub(crate) mod rust_noise;
 mod rust_refs;
 mod rust_types;
-mod rust_use;
+pub(crate) mod rust_use;
 
 pub use ecma::EcmaExtractor;
 pub use python::PythonExtractor;

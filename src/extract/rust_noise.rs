@@ -25,7 +25,7 @@ pub const DEREFS: &[&str] =
     &["Box", "Rc", "Arc", "Ref", "RefMut", "MutexGuard", "RwLockReadGuard", "RwLockWriteGuard", "Pin", "Cow"];
 
 /// Methods that give back a value of the same type.
-pub const SAME: &[&str] = &["clone", "to_owned", "as_ref", "as_mut", "borrow", "borrow_mut", "unwrap", "expect"];
+pub const SAME: &[&str] = &["clone", "to_owned", "as_ref", "as_mut", "borrow", "borrow_mut"];
 
 pub const STD_MACROS: &[&str] = &[
     "println", "print", "eprintln", "eprint", "format", "format_args", "write", "writeln", "vec", "panic", "assert",

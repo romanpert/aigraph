@@ -31,7 +31,7 @@ ref Reference Store recv=- from=Runner.go line=30
 ref Call new recv=Store. from=Runner.go line=30
 ref Reference Store recv=- from=Runner.go line=31
 ref Call open recv=Store. from=Runner.go line=31
-ref Call save recv=Store. from=Runner.go line=32
+ref Call save recv=Store.?. from=Runner.go line=32
 ref Reference Store recv=- from=Runner.go line=33
 ref Call unknown recv=- from=Runner.go line=33
 ref Call save recv=Store. from=Runner.go line=34

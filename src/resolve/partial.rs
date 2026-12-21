@@ -797,8 +797,10 @@ impl Sight {
                 }
             }
             s.new.extend(new.syms.iter().map(|y| y.id));
-            let was: FxMap<i64, bool> = old.syms.iter().map(|y| (y.id, y.local)).collect();
-            let moved = new.syms.iter().filter(|y| was.get(&y.id).is_some_and(|&l| l != y.local || old.is_test != new.is_test));
+            // (`pub` only counts in Rust: see `Ctx::reaches`.)
+            let sight = |y: &Sym, f: &Iface| (y.local, f.is_test, f.rust && y.exported);
+            let was: FxMap<i64, _> = old.syms.iter().map(|y| (y.id, sight(y, old))).collect();
+            let moved = new.syms.iter().filter(|y| was.get(&y.id).is_some_and(|w| *w != sight(y, new)));
             s.moved.extend(moved.map(|y| y.name.clone()));
         }
         let mut st = tx.prepare_cached("SELECT DISTINCT file_id FROM imports WHERE imported = '*' AND local IN ('', '*')")?;

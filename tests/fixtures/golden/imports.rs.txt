@@ -25,12 +25,14 @@ import local=base module=::core imported=- level=0 line=15
 import local=plain module=self::plain imported=- level=0 line=17
 import local=shown module=self::shown imported=- level=0 line=18 reexport
 import local=odd module=self::../odd/place.rs imported=- level=0 line=20
-import local=up_two module=super imported=up_two level=0 line=24
-import local=X module=self::inline::own imported=X level=0 line=25
-import local=* module=crate::other imported=* level=0 line=27
+import local=up_one module=super imported=up_one level=2601207962 line=23
+import local=up_two module=super::super imported=up_two level=2601207962 line=24
+import local=X module=self::own imported=X level=2601207962 line=25
+import local=* module=super imported=* level=2601207962 line=26
+import local=* module=crate::other imported=* level=2601207962 line=27
 import local=below module=self::inline::below imported=- level=0 line=28
-import local=sibling module=self::inline imported=sibling level=0 line=30
+import local=sibling module=super imported=sibling level=3825854848 line=30
 import local=lowest module=self::inline::again::lowest imported=- level=0 line=31
-import local=Late module=crate::late imported=Late level=0 line=36
+import local=Late module=crate::late imported=Late level=498235933 line=36
 ref Reference Late recv=- from=body line=37
 ref Call new recv=Late. from=body line=37
