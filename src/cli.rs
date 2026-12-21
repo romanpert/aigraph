@@ -2,7 +2,9 @@
 
 use crate::error::{Fail, Res};
 use crate::fresh::{self, Opts};
+use crate::git::Repo;
 use crate::index::{self, Listing};
+use crate::old_index;
 use crate::query::{self, impact::Dir};
 use crate::store::Store;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -132,8 +134,9 @@ pub fn run_cmd(opts: &Opts, cmd: &Cmd) -> Res<Value> {
         Cmd::Index { full } => run_index(opts, *full, true),
         Cmd::Update => run_index(opts, false, false),
         Cmd::Status => {
-            let (_repo, store, stamp, d) = fresh::inspect(opts)?;
-            let v = query::status::run(&store, &stamp, &d)?;
+            let (repo, store, stamp, d) = fresh::inspect(opts)?;
+            let mut v = query::status::run(&store, &stamp, &d)?;
+            v["old_indexes"] = old_index::report(&repo, opts);
             Ok(with_index(v, stamp.to_json(d.is_fresh())))
         }
         Cmd::Query { text, limit, kind, path_prefix } => {
@@ -181,9 +184,15 @@ pub fn run_guarded(opts: &Opts, cmd: &Cmd) -> Res<Value> {
 
 fn run_index(opts: &Opts, full: bool, is_index: bool) -> Res<Value> {
     let repo = fresh::open_repo(opts)?;
-    let path = fresh::db_path(&repo, opts);
+    let v = build_index(&repo, opts, full, is_index)?;
+    old_index::sweep(&repo, opts);
+    Ok(v)
+}
+
+fn build_index(repo: &Repo, opts: &Opts, full: bool, is_index: bool) -> Res<Value> {
+    let path = fresh::db_path(repo, opts);
     if !path.exists() {
-        let (store, rep) = fresh::create(&repo, &path, opts)?;
+        let (store, rep) = fresh::create(repo, &path, opts)?;
         return Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)));
     }
     let mut store = Store::open(&path)?;
@@ -207,20 +216,20 @@ fn run_index(opts: &Opts, full: bool, is_index: bool) -> Res<Value> {
                 }
             }
             let opts2 = Opts { org: opts.org.clone().or(stamp.org_id.clone()), ..opts.clone() };
-            let (store, rep) = fresh::create(&repo, &path, &opts2)?;
+            let (store, rep) = fresh::create(repo, &path, &opts2)?;
             return Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)));
         }
-        let rep = index::update(&repo, &mut store, Listing::Discover, None, true, opts.extractors)?;
+        let rep = index::update(repo, &mut store, Listing::Discover, None, true, opts.extractors)?;
         return Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)));
     }
     let (listing, look) = match is_index {
         true => (Listing::Discover, None),
         false => {
-            let (listing, look) = fresh::drift(&repo, &store, &stamp)?.plan();
+            let (listing, look) = fresh::drift(repo, &store, &stamp)?.plan();
             (listing, Some(look))
         }
     };
-    let rep = index::update(&repo, &mut store, listing, look.as_deref(), false, opts.extractors)?;
+    let rep = index::update(repo, &mut store, listing, look.as_deref(), false, opts.extractors)?;
     Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)))
 }
 
