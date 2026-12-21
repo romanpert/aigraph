@@ -136,6 +136,7 @@ struct FileI {
     id: i64,
     path: String,
     lang: Lang,
+    is_test: bool,
     module_sym: usize,
 }
 
@@ -472,10 +473,10 @@ impl Ctx {
             part: None,
         };
         {
-            let mut st = conn.prepare("SELECT id, path, lang, exports FROM files ORDER BY id")?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))?;
+            let mut st = conn.prepare("SELECT id, path, lang, exports, is_test FROM files ORDER BY id")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?)))?;
             for row in rows {
-                let (id, path, lang, exports) = row?;
+                let (id, path, lang, exports, is_test) = row?;
                 let lang = match lang.as_str() {
                     "python" => Lang::Python,
                     "typescript" => Lang::TypeScript,
@@ -489,7 +490,7 @@ impl Ctx {
                 c.file_by_id.insert(id, i);
                 c.file_by_path.insert(path.clone(), i);
                 c.all_paths.insert(path.clone());
-                c.files.push(FileI { id, path, lang, module_sym: usize::MAX });
+                c.files.push(FileI { id, path, lang, is_test, module_sym: usize::MAX });
             }
             let mut st = conn.prepare("SELECT path FROM unmapped")?;
             for p in st.query_map([], |r| r.get::<_, String>(0))? {
@@ -1181,6 +1182,26 @@ impl Ctx {
         hit
     }
 
+    /// The last resort for a ref of `file`: the only symbol of that name in the repo, if it can
+    /// be what `file` means. Production code does not use tests, a language does not call
+    /// another, and a function inside a function is only seen from outside in TS/JS, as part
+    /// of the object it returns (`makeApi().f()`).
+    fn guess(&self, file: usize, name: &str, receiver: bool, kinds: &[SymbolKind]) -> Option<(usize, Conf)> {
+        let s = self.unique_global(name, kinds)?;
+        let (from, to) = (&self.files[file], &self.files[self.syms[s].file]);
+        let python = to.lang == Lang::Python;
+        let seen = self.syms[s].file == file
+            || (from.is_test || !to.is_test)
+                && (from.lang == Lang::Python) == python
+                && ((receiver && !python) || !self.is_local(s));
+        seen.then_some((s, Conf::Name))
+    }
+
+    /// Is `s` defined inside a function?
+    fn is_local(&self, s: usize) -> bool {
+        std::iter::successors(self.syms[s].parent, |&p| self.syms[p].parent).any(|p| is_function(self.syms[p].kind))
+    }
+
     fn bind(&self, file: usize, name: &str) -> Option<ImpRes> {
         if !self.has(file) {
             return None;
@@ -1251,7 +1272,7 @@ impl Ctx {
             if self.outside(file, &[name]) {
                 return None;
             }
-            return self.unique_global(name, fallback_kinds).map(|s| (s, Conf::Name));
+            return self.guess(file, name, false, fallback_kinds);
         };
         let segs: Vec<&str> = rcv.split('.').collect();
         if segs.iter().all(|s| is_ident(s)) {
@@ -1269,7 +1290,7 @@ impl Ctx {
                 return None;
             }
         }
-        self.unique_global(name, fallback_kinds).map(|s| (s, Conf::Name))
+        self.guess(file, name, true, fallback_kinds)
     }
 
     /// `a.b.name` where `a` is a binding or a local definition: descend modules/classes.
@@ -1360,6 +1381,10 @@ impl Ctx {
         });
         hits.filter(|h| h.0 != i).collect()
     }
+}
+
+fn is_function(k: SymbolKind) -> bool {
+    matches!(k, SymbolKind::Function | SymbolKind::Method | SymbolKind::Component)
 }
 
 fn is_ident(s: &str) -> bool {

@@ -28,8 +28,8 @@ impl Rng {
     }
 }
 
-const PY: &[&str] = &["pkg/__init__.py", "pkg/a.py", "pkg/b.py", "pkg/c.py", "pkg/sub/__init__.py", "pkg/sub/d.py", "main.py", "other/a.py", "other/x.py", "pkg/sub/x.py"];
-const TS: &[&str] = &["web/index.ts", "web/a.ts", "web/b.tsx", "web/c.ts", "web/x/a.ts", "web/x/b.ts", "web/a.js"];
+const PY: &[&str] = &["pkg/__init__.py", "pkg/a.py", "pkg/b.py", "pkg/c.py", "pkg/sub/__init__.py", "pkg/sub/d.py", "main.py", "other/a.py", "other/x.py", "pkg/sub/x.py", "tests/test_t.py"];
+const TS: &[&str] = &["web/index.ts", "web/t.test.ts", "web/a.ts", "web/b.tsx", "web/c.ts", "web/x/a.ts", "web/x/b.ts", "web/a.js"];
 const CLASSES: &[&str] = &["K", "L", "M"];
 const FUNCS: &[&str] = &["f", "g", "h", "_p"];
 const LOCALS: &[&str] = &["K", "L", "f", "g", "x", "y", "a", "b"];
@@ -93,7 +93,13 @@ fn common(r: &mut Rng, path: &str) -> String {
             format!("def class {} # #{bases}{}", r.pick(CLASSES), if r.one_in(2) { " exported" } else { "" })
         }
         2 => format!("def method {}.{} # #", r.pick(CLASSES), r.pick(FUNCS)),
-        3 => format!("def class {}.{} # #", r.pick(CLASSES), r.pick(CLASSES)),
+        3 => match r.below(4) {
+            // Inside a function: its class, then a method of that class.
+            0 => format!("def {} f.{} # #", r.pick(&["class", "function"]), r.pick(CLASSES)),
+            1 => format!("def method f.{}.{} # #", r.pick(CLASSES), r.pick(FUNCS)),
+            2 => format!("def class f # #"),
+            _ => format!("def class {}.{} # #", r.pick(CLASSES), r.pick(CLASSES)),
+        },
         4 => format!("def function {} # #{}", r.pick(FUNCS), if r.one_in(2) { " exported" } else { "" }),
         5..=8 => {
             let module = r.pick(if py { PY_MODULES } else { TS_MODULES });

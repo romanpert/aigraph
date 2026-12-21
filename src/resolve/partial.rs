@@ -32,6 +32,8 @@ struct Sym {
     parent: Option<i64>,
     bases: String,
     exported: bool,
+    /// Inside a function, at any depth: a guess by name may not reach it.
+    local: bool,
 }
 
 /// Everything about a file that the rest of the graph, or its own global edges, depend on.
@@ -43,20 +45,28 @@ pub struct Iface {
     imports: Vec<(String, String)>,
     star: Vec<String>,
     routed: bool,
+    is_test: bool,
     inherits: Vec<(i64, i64)>,
 }
 
 impl Iface {
     pub fn read(tx: &Transaction, file_id: i64) -> Result<Iface> {
-        let exports = tx.prepare_cached("SELECT exports FROM files WHERE id=?1")?.query_row([file_id], |r| r.get(0))?;
-        let mut f = Iface { exports, ..Default::default() };
+        let (exports, is_test) = tx
+            .prepare_cached("SELECT exports, is_test FROM files WHERE id=?1")?
+            .query_row([file_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut f = Iface { exports, is_test, ..Default::default() };
         let mut st = tx.prepare_cached("SELECT id, kind, name, parent_id, bases, exported FROM symbols WHERE file_id=?1")?;
         let rows = st.query_map([file_id], |r| {
-            Ok(Sym { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, parent: r.get(3)?, bases: r.get(4)?, exported: r.get(5)? })
+            Ok(Sym { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, parent: r.get(3)?, bases: r.get(4)?, exported: r.get(5)?, local: false })
         })?;
-        for s in rows {
-            f.syms.insert(s?);
+        let mut syms = rows.collect::<rusqlite::Result<Vec<Sym>>>()?;
+        let up: FxMap<i64, (Option<i64>, bool)> =
+            syms.iter().map(|s| (s.id, (s.parent, kind_from_str(&s.kind).is_some_and(is_function)))).collect();
+        for s in &mut syms {
+            let above = std::iter::successors(s.parent, |p| up.get(p)?.0);
+            s.local = above.into_iter().any(|p| up.get(&p).is_some_and(|x| x.1));
         }
+        f.syms.extend(syms);
         let mut st = tx.prepare_cached(
             "SELECT local, module, imported, level, reexport FROM imports WHERE file_id=?1 ORDER BY id",
         )?;
@@ -95,6 +105,9 @@ impl Iface {
             return None;
         }
         let mut out: FxSet<String> = self.syms.symmetric_difference(&new.syms).map(|s| s.name.clone()).collect();
+        if self.is_test != new.is_test {
+            out.extend(self.symbol_names().chain(new.symbol_names()));
+        }
         let list = |e: &Option<String>| e.iter().flat_map(|e| e.split('\n')).map(String::from).collect::<FxSet<_>>();
         out.extend(list(&self.exports).symmetric_difference(&list(&new.exports)).cloned());
         let binds = |f: &Iface| {
@@ -717,6 +730,8 @@ pub(super) fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<std:
 struct Sight {
     old: FxMap<String, Vec<(i64, SymbolKind)>>,
     new: FxSet<i64>,
+    /// Names of symbols that stay, but can be seen from more or fewer places.
+    moved: FxSet<String>,
     /// Files with star imports, and with classes that inherit.
     stars: FxSet<i64>,
     heirs: FxSet<i64>,
@@ -725,7 +740,7 @@ struct Sight {
 
 impl Sight {
     fn new(tx: &Transaction, edited: &[(i64, Iface, Iface)], heirs: FxSet<i64>) -> Result<Sight> {
-        let mut s = Sight { old: FxMap::default(), new: FxSet::default(), stars: FxSet::default(), heirs, roots: FxMap::default() };
+        let mut s = Sight { old: FxMap::default(), new: FxSet::default(), moved: FxSet::default(), stars: FxSet::default(), heirs, roots: FxMap::default() };
         for (_, old, new) in edited {
             for y in &old.syms {
                 let kind = kind_from_str(&y.kind).unwrap_or(SymbolKind::Variable);
@@ -734,6 +749,9 @@ impl Sight {
                 }
             }
             s.new.extend(new.syms.iter().map(|y| y.id));
+            let was: FxMap<i64, bool> = old.syms.iter().map(|y| (y.id, y.local)).collect();
+            let moved = new.syms.iter().filter(|y| was.get(&y.id).is_some_and(|&l| l != y.local || old.is_test != new.is_test));
+            s.moved.extend(moved.map(|y| y.name.clone()));
         }
         let mut st = tx.prepare_cached("SELECT DISTINCT file_id FROM imports WHERE imported = '*' AND local IN ('', '*')")?;
         for f in st.query_map([], |r| r.get(0))? {
@@ -744,6 +762,9 @@ impl Sight {
 
     /// Is the symbol a bare `name` falls back to another one now (or none, or one at last)?
     fn unique_changed(&self, tx: &Transaction, name: &str) -> Result<bool> {
+        if self.moved.contains(name) {
+            return Ok(true);
+        }
         let mut st = tx.prepare_cached("SELECT id, kind FROM symbols WHERE name = ?1")?;
         let rows = st.query_map([name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut now = Vec::new();

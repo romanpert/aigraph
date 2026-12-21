@@ -360,3 +360,50 @@ fn every_edge_has_the_line_it_was_written_on() {
         c.query_row("SELECT count(*), count(*) FILTER (WHERE line < 1) FROM edges WHERE kind = 'inherits'", [], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
     assert!(n > 0 && zero == 0, "{zero} of {n} inheritance edges have no line");
 }
+
+/// Who a call by unique name reaches: `target` in `file`, called from `caller` as `rcv.name()`.
+fn by_name(file: &str, target: &str, caller: &str, rcv: &str) -> usize {
+    let r = TestRepo::new();
+    r.write(file, &format!("def function outer 1 9\ndef class outer.K 2 8\n{target}\n"));
+    let recv = if rcv.is_empty() { String::new() } else { format!(" recv={rcv}") };
+    r.write(caller, &format!("def function use 1 3\nref call zeros 2 from=use{recv}\n"));
+    r.commit("init");
+    callers(&r.context("zeros").unwrap()).len()
+}
+
+#[test]
+fn a_unique_name_is_a_guess_only_where_it_can_be_seen() {
+    const TOP: &str = "def function zeros 9 9";
+    const LOCAL: &str = "def function outer.zeros 3 4";
+    const DEEP: &str = "def method outer.K.zeros 3 4";
+    assert_eq!(by_name("a.py", TOP, "b.py", "np"), 1);
+    // A function inside a function cannot be called from another file...
+    assert_eq!(by_name("a.py", LOCAL, "b.py", "np"), 0);
+    assert_eq!(by_name("a.py", LOCAL, "b.py", ""), 0);
+    assert_eq!(by_name("a.py", DEEP, "b.py", "np"), 0);
+    // ...but in TS a function returns an object that carries it: `makeApi().zeros()`.
+    assert_eq!(by_name("a.ts", LOCAL, "b.tsx", "api"), 1);
+    assert_eq!(by_name("a.ts", LOCAL, "b.tsx", ""), 0);
+    // Python does not call TypeScript, nor the other way round.
+    assert_eq!(by_name("a.ts", TOP, "b.py", "np"), 0);
+    assert_eq!(by_name("a.py", TOP, "b.ts", "np"), 0);
+    // Production code does not call a test's helper; a test may.
+    assert_eq!(by_name("tests/test_a.py", TOP, "b.py", "np"), 0);
+    assert_eq!(by_name("tests/test_a.py", TOP, "tests/test_b.py", "np"), 1);
+    assert_eq!(by_name("a.py", TOP, "tests/test_b.py", "np"), 1);
+}
+
+#[test]
+fn a_name_that_stops_being_local_is_found_by_an_update() {
+    let r = TestRepo::new();
+    let outer = |kind: &str| format!("def {kind} outer 1 9\ndef class outer.K 2 8\ndef method outer.K.zeros 3 4\n");
+    r.write("a.py", &outer("class"));
+    r.write("b.py", "def function use 1 3\nref call zeros 2 from=use recv=x\n");
+    r.commit("init");
+    let n = || callers(&r.context("zeros").unwrap()).len();
+    assert_eq!(n(), 1);
+    r.write("a.py", &outer("function")); // `zeros` itself keeps its id and its parent
+    assert_eq!(n(), 0);
+    r.write("a.py", &outer("class"));
+    assert_eq!(n(), 1);
+}

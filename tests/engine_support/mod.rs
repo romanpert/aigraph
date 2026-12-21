@@ -34,9 +34,9 @@ impl Extractor for FakeEx {
     fn lang(&self) -> Lang {
         self.0
     }
-    fn extract(&self, _path: &str, source: &[u8]) -> FileFacts {
+    fn extract(&self, path: &str, source: &[u8]) -> FileFacts {
         let text = String::from_utf8_lossy(source);
-        let mut f = FileFacts::default();
+        let mut f = FileFacts { is_test: aigraph::extract::common::is_test_path(path), ..Default::default() };
         let idx = |f: &FileFacts, q: &str| f.symbols.iter().position(|s| s.qualname == q);
         for line in text.lines() {
             let w: Vec<&str> = line.split_whitespace().collect();
