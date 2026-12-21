@@ -4,7 +4,7 @@ A code graph for AI agents: who calls this, what breaks if I change it, what did
 change, which handler serves this route. One Rust binary, one SQLite file, JSON answers.
 It never answers from a stale index, and it says so when it could not look.
 
-Languages: Python, TypeScript, TSX, JavaScript. The full contract is in
+Languages: Python, TypeScript, TSX, JavaScript, Rust. The full contract is in
 [docs/CONTRACT.md](docs/CONTRACT.md).
 
 ## Install
@@ -50,19 +50,23 @@ For Claude Code, in `.mcp.json`:
   confidence (`exact`, `alias`, `import`, `name`). A route whose mount paths could not all be
   worked out is marked `truncated`.
 - **The repo is not trusted.** Nothing in it is executed: git runs without hooks, filters,
-  fsmonitor or network, and never diffs the working tree. Links that leave the repo are not
+  fsmonitor or network, and never diffs the working tree. A file git stores through a filter
+  is judged without running it; when nobody can tell, it is listed as `filtered`. Links that leave the repo are not
   read. Graph searches have fixed limits.
 - **One bad file costs one file.** If an extractor panics, that file is reported in `status`
   and the rest is indexed. A panicking command changes nothing in the index.
-- **Read-only on your code.** It writes its database and nothing else.
+- **Read-only on your code.** It writes its database and nothing else. Indexes left by older
+  versions are removed after a week without use.
 
 ## Known gaps
 
-- No symbols for the methods of object literals or for anonymous classes.
-- Reading `Enum.Member` is not a reference to the enum.
-- No WebSocket routes and no Next.js `pages/api` routes.
-- Tests are listed by `impact` but do not count towards the risk.
-- Git LFS files and files with custom clean filters can show up as changed when they are not.
+- Objects made inside a function (`return { save() {} }`) have no symbols for their methods.
+- An enum that inherits from another enum of the repo is not seen as one; reading a constant
+  of an ordinary class (`Settings.LIMIT`) is not a reference.
+- A WebSocket or HTTP call whose URL is a variable, or a constant of another file, has no route.
+- A name written as a string (`monkeypatch.setattr(mod, "name", …)`) is not a reference.
+- Rust: code that macros generate, names captured in format strings (`"{NAME}"`), methods
+  reached through `Deref` or a type alias, and `cfg` variants (all are read as if active).
 
 ## Develop
 

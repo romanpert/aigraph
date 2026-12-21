@@ -9,8 +9,8 @@ Licence rule for everything we ship or load: MIT / Apache-2.0 / BSD only. No CC-
 no research-only weights, no custom click-through terms. (Ruled out, for example: jina-clip-v2 and jina-embeddings-v3, CC-BY-NC-4.0.)
 
 ## Phase 1 — code graph (built and measured, see `eval/RESULTS.md`)
-Python, TypeScript/TSX, JavaScript. Symbols, imports with aliases, calls, JSX renders,
-HTTP routes (FastAPI serve + web call + Next.js route.ts, router prefixes joined),
+Python, TypeScript/TSX, JavaScript, Rust (0.2.0). Symbols, imports with aliases, calls, JSX renders,
+HTTP and WebSocket routes (FastAPI serve + web call + Next.js, router prefixes joined),
 tests. impact / context / detect-changes / query / routes / status, CLI + MCP.
 Freshness stamp; never answers stale. Index in `<git-dir>/aigraph/`.
 
@@ -20,7 +20,7 @@ Next on speed, in order of what is left to gain:
   PC), now more than the resolution itself. A watcher inside the MCP process could update
   in the background, but the gate stays: a late event must never become a stale answer.
 - The module map, rebuilt on every update (~30 ms).
-- `__init__.py`, `index.ts`, tsconfig and star-import changes still load the whole graph.
+- `__init__.py`, `index.ts`, tsconfig, star-import and Rust `mod` changes still load the whole graph.
 
 ## Phase 2 — every file is a node
 - Every tracked file becomes a `File` node with kind (code, doc, config, data, asset,

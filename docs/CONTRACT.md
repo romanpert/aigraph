@@ -1,4 +1,4 @@
-# aigraph — contract (v0.1)
+# aigraph — contract (v0.2)
 
 The single source of truth for every module and every consumer (an agent, an editor, a
 script). Change it here first, then the code.
@@ -19,6 +19,10 @@ script). Change it here first, then the code.
 
 - Default: `<git-dir>/aigraph/index-<schema version>.db` (`git rev-parse --git-dir`): per worktree,
   outside the working tree, not tracked, not mirrored as source.
+- An index of an older schema, at the default place, is removed after an index build or an
+  update when it has had no write for 7 days and nobody has it open. Never one that is newer, a
+  link, or named by `--db`. `status.old_indexes` lists those still there
+  (`file`, `bytes`, `idle_days`); `AIGRAPH_TRACE=1` says why one was kept.
 - `--db <path>` / `AIGRAPH_DB` overrides (for a host that keeps indexes elsewhere).
 - `--org <id>`: stored in `meta.org_id` at creation; opening with a different
   `--org` is an error (`org_mismatch`). A host that serves several organisations must always pass it.
@@ -28,6 +32,9 @@ script). Change it here first, then the code.
 `meta` holds `head_commit`, `dirty_fingerprint` (sha1 over sorted
 `path\0blob_sha\n` of tracked+untracked indexed-language files that differ from
 HEAD), `indexed_at`, `tool_version`, `schema_version`.
+
+The files that say what an import means (`tsconfig*.json`, `jsconfig*.json`, `package.json`,
+`Cargo.toml`) are watched the same way: an edit to one of them alone also makes the index stale.
 
 Every read command, and every MCP tool call, first computes HEAD and the dirty fingerprint:
 - equal to the stamp → answer, with `"fresh": true` and the stamp in `index`.
@@ -46,10 +53,10 @@ Errors: `{"error": code, "message", ...}` with exit 2 (usage/not_found/ambiguous
 |---|---|
 | `aigraph index [--full]` | `{"files_parsed","files_skipped","unmapped":{"reason":count},"parse_errors":N,"extract_panics":N,"ms":{...}}` |
 | `aigraph update` | same as index, only changed files |
-| `aigraph status` | stamp, counts by lang/kind, staleness (measured, never updated), parse errors top-10, `extract_panics`, `unmapped` by reason, `routes_truncated`, `http_truncated`, `lookups_truncated` |
+| `aigraph status` | stamp, counts by lang/kind, staleness (measured, never updated), parse errors top-10, `extract_panics`, `unmapped` by reason, `routes_truncated`, `http_truncated`, `lookups_truncated`, `old_indexes` |
 | `aigraph query "<text>" [--limit 20] [--kind K] [--path-prefix P]` | `{"results":[{symbol, "score"}]}` FTS5 BM25 over name tokens (snake/camel split), qualname, path, signature, doc |
 | `aigraph context <name> [--file P] [--content]` | `{"symbol", "callers":[ref], "callees":[ref], "imports":[...], "imported_by":[file], "routes":[route], "tests":[symbol], "code"?}` |
-| `aigraph impact <name> [--file P] [--direction upstream\|downstream] [--depth 3]` | `{"target", "risk":"LOW\|MEDIUM\|HIGH\|CRITICAL", "by_depth":[[ref]], "files":N, "tests":[symbol], "routes":[route], "truncated":bool}` |
+| `aigraph impact <name> [--file P] [--direction upstream\|downstream] [--depth 3]` | `{"target", "risk":"LOW\|MEDIUM\|HIGH\|CRITICAL", "upstream_symbols":N, "test_files":N, "by_depth":[[ref]], "files":N, "tests":[symbol], "routes":[route], "truncated":bool}` |
 | `aigraph detect-changes [--base REF] [--staged]` | `{"changed":[{symbol, "lines":[a,b], "impact":{risk, callers:N}}], "unmapped_files":[{"path","reason"}], "deleted_symbols":[...]}` |
 | `aigraph routes [--path P] [--method M]` | `{"routes":[{"method","path","serve":[symbol],"call":[symbol],"truncated"?:true}]}` |
 | `aigraph mcp` | stdio MCP server: tools `query`, `context`, `impact`, `detect_changes`, `routes`, `status` with the same JSON |
@@ -59,18 +66,23 @@ Errors: `{"error": code, "message", ...}` with exit 2 (usage/not_found/ambiguous
 
 A file is `unmapped` with a stable reason: `unsupported_extension`, `binary`, `generated`,
 `minified`, `too_large`, `symlink`, `symlink_outside_repo`, `not_a_file`, `unreadable`,
-`extractor_unavailable`. A file whose extractor panics stays in `files` with a fixed parse
+`extractor_unavailable`; in `detect-changes` also `filtered`: git stores the file through a
+filter, its stat is not the one git last saw clean, and only the filter could tell whether it
+changed. (A Git LFS file is compared with its pointer, by size and sha256.) An indexed file is
+listed there and mapped as well, which may list too much. A file whose extractor panics stays in `files` with a fixed parse
 error and no symbols of its own; `detect-changes` lists it as `extractor_panicked`.
 
 Ambiguity: a bare name matching several symbols → exit 2 `ambiguous` with up to 20
 candidates, unless `--file` (or `file:qualname`, e.g. `apps/core/src/x.py:Foo.bar`) picks one.
 
-Risk: by distinct upstream symbols within depth (LOW < 5, MEDIUM < 20, HIGH < 60,
-CRITICAL ≥ 60) and bumped one level when a route or > 10 files are reached.
+Risk: by callers within depth (LOW < 5, MEDIUM < 20, HIGH < 60, CRITICAL ≥ 60). A caller is a
+distinct production symbol (`upstream_symbols`) or a whole test file (`test_files`): what
+breaks together counts once, and one more test in a file does not raise the risk. Bumped one
+level when a route or more than 10 files with production callers are reached.
 
 ## Schema (SQLite, owner: `store.rs`)
 
-`meta(key PK, value)` · `files(id PK, path UNIQUE, lang, blob_sha, size, is_test, parse_errors, first_error, panicked, exports NULL, mtime_ns, git_sha, git_sha_lf)` ·
+`meta(key PK, value)` (also `configs`, `ts_config`, `rust_tree`: what imports meant) · `files(id PK, path UNIQUE, lang, blob_sha, size, is_test, parse_errors, first_error, panicked, exports NULL, mtime_ns, git_sha, git_sha_lf)`, where `git_sha_lf` is the id git stores when it is not that of the file ·
 `symbols(id PK, file_id, kind, name, qualname, start_line, end_line, parent_id, signature, doc, exported)` ·
 `imports(file_id, local, module, imported, level, line, reexport, target_file_id NULL, target_symbol_id NULL, confidence NULL)` ·
 `refs(id PK, file_id, from_symbol_id NULL, kind, name, receiver, line)` — raw, per file ·
@@ -100,7 +112,14 @@ report says which ran: 0 = the whole graph, and then `resolve.whole_because` say
    gives what `__all__` lists, or the names without a leading `_` when there is no list; then same-file definitions → `exact`; then `self.x`/`cls.x`
    to the enclosing class's methods and bases → `exact`; then a unique global name of the
    right kind → `name` (low confidence, flagged), unless the name is imported from outside
-   the repo (`json.loads` is never a symbol here). Otherwise unresolved (kept in `refs`).
+   the repo (`json.loads` is never a symbol here), or the file could not mean that symbol:
+   another language, a test seen from production code, or a function inside a function (in
+   TS/JS it still may be part of the object that function returns: `makeApi().save()`).
+   Otherwise unresolved (kept in `refs`).
+   The methods of an object literal are `api.save`, nested ones `api.admin.save`;
+   `export default { … }` is `(default)`. They are found through their object, not by name
+   alone. Reading `Color.RED` is a `reference` to `Color` when that is an enum (stored in
+   `refs` with kind `member`).
 3. HTTP: serve paths are joined with their router prefixes (`APIRouter(prefix)`,
    `include_router(prefix)`, transitively); both sides normalised (`{x}`, `${x}`, `:x`
    → `{}`; catch-alls `[...x]`, `{x:path}` → `{...}`, one segment or more; `[[...x]]` →
@@ -108,4 +127,13 @@ report says which ran: 0 = the whole graph, and then `resolve.whole_because` say
    serve-side route with the same normalised path and a compatible method → edge `http`.
    A specific route wins over a catch-all. A mount path that is cyclic or over the limits
    (256 per router, 2048 bytes) is left out and its routes are marked `truncated`.
-4. Tests: a test file's refs to a symbol make that symbol's `tests` list.
+   A WebSocket is the method `WS`, on both sides. It links only to `WS`; `ANY` is every method
+   but that one. A URL with another server's host is not a call to this repo. In Next.js,
+   `app/api/**/route.ts` serves by the name of its exports and `pages/api/**` as `ANY`.
+4. Tests: a test file's refs to a symbol make that symbol's `tests` list. In Rust, so do those
+   inside a `mod tests` (or `test`) of any file.
+5. Rust: the module tree comes from `mod` items and from each `Cargo.toml` (lib, bins, tests,
+   examples, benches, workspace members), read as data: nothing is built or run. Paths follow
+   `use`, globs and `pub use`. `Type::f()` and `self.f()` are `exact`; a method on a value of
+   unknown type is a guess by unique name, as in rule 2. Methods are `Type.method`; those of a
+   trait implementation also `Trait.method`. `macro_rules!` has the kind `macro`.

@@ -55,7 +55,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "routes",
-            "description": "HTTP routes with router prefixes joined, the handlers serving them and the calls reaching them.",
+            "description": "HTTP and WebSocket (method WS) routes with router prefixes joined, the handlers serving them and the calls reaching them.",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string"}, "method": {"type": "string"}
             }, "additionalProperties": false}
