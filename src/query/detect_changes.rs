@@ -7,6 +7,7 @@
 //! files that differ are read and diffed here.
 
 use super::impact::{bfs, risk, Dir};
+use super::filtered::{self, Verdict};
 use super::{sym_from_row, Sym, SYM_SELECT};
 use crate::guard;
 use crate::error::{Fail, Res};
@@ -111,6 +112,8 @@ struct Change {
     path: String,
     base: Option<String>,
     new: Option<New>,
+    /// Git stores it through a filter, and only that filter knows whether it changed.
+    filtered: bool,
 }
 
 /// The new side of a change.
@@ -124,8 +127,9 @@ enum New {
 }
 
 /// Every file git knows on the new side of a working-tree comparison comes from the store,
-/// which the gate has just made fresh: no listing, no process.
-fn worktree_changes(store: &Store, root: &Root, base: &HashMap<String, Entry>) -> Res<Vec<Change>> {
+/// which the gate has just made fresh: no listing, and no process unless a file that
+/// differs may be stored through a filter.
+fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<String, Entry>) -> Res<Vec<Change>> {
     let conn = &store.conn;
     let differs = |path: &str, git: &Option<String>, lf: &Option<String>| match base.get(path) {
         None => true,
@@ -142,7 +146,7 @@ fn worktree_changes(store: &Store, root: &Root, base: &HashMap<String, Entry>) -
         for row in rows {
             let (path, id, git, lf) = row?;
             if differs(&path, &git, &lf) {
-                out.push(Change { base: base_sha(&path), new: Some(New::Indexed(id)), path: path.clone() });
+                out.push(Change { base: base_sha(&path), new: Some(New::Indexed(id)), path: path.clone(), filtered: false });
             }
             listed.insert(path);
         }
@@ -197,6 +201,8 @@ fn worktree_changes(store: &Store, root: &Root, base: &HashMap<String, Entry>) -
             match root.read(&o.path) {
                 Ok(b) => {
                     let (git, lf) = blob_ids(&b);
+                    // The same bytes as last time: what git stores for them is known.
+                    let lf = if o.git.as_ref() == Some(&git) { o.lf.clone() } else { lf };
                     Seen::Hashed { size, mtime, git: Some(git), lf, reason: None }
                 }
                 Err(b) => Seen::Hashed {
@@ -223,11 +229,32 @@ fn worktree_changes(store: &Store, root: &Root, base: &HashMap<String, Entry>) -
             }
         };
         if !sub && differs(&o.path, &git, &lf) {
-            out.push(Change { base: base_sha(&o.path), new: Some(New::Unmapped(reason)), path: o.path.clone() });
+            out.push(Change {
+                base: base_sha(&o.path),
+                new: Some(New::Unmapped(reason)),
+                path: o.path.clone(),
+                filtered: false,
+            });
         }
         listed.insert(o.path);
     }
-    if !store.read_only && !cache.is_empty() {
+    let attributes: Vec<&str> =
+        listed.iter().map(String::as_str).filter(|p| p.rsplit('/').next() == Some(".gitattributes")).collect();
+    let asked: Vec<(&str, &str)> = out.iter().filter_map(|c| Some((c.path.as_str(), c.base.as_deref()?))).collect();
+    let verdicts = filtered::judge(repo, root, &attributes, &asked)?;
+    // What git stores for these bytes is now known: kept, so the next call need not ask.
+    let mut stored: Vec<(String, String)> = Vec::new();
+    out.retain_mut(|c| match verdicts.get(&c.path) {
+        Some(Verdict::Same) => {
+            stored.extend(c.base.take().map(|b| (std::mem::take(&mut c.path), b)));
+            false
+        }
+        v => {
+            c.filtered = v == Some(&Verdict::Unknown);
+            true
+        }
+    });
+    if !store.read_only && !(cache.is_empty() && stored.is_empty()) {
         let tx = conn.unchecked_transaction()?;
         {
             let mut up = tx.prepare(
@@ -236,12 +263,18 @@ fn worktree_changes(store: &Store, root: &Root, base: &HashMap<String, Entry>) -
             for (p, size, mtime, git, lf) in &cache {
                 up.execute(params![p, size, mtime, git, lf])?;
             }
+            for table in ["files", "unmapped"] {
+                let mut up = tx.prepare(&format!("UPDATE {table} SET git_sha_lf=?2 WHERE path=?1"))?;
+                for (p, sha) in &stored {
+                    up.execute(params![p, sha])?;
+                }
+            }
         }
         tx.commit()?;
     }
     for (p, e) in base {
         if !listed.contains(p) && !e.is_submodule() {
-            out.push(Change { path: p.clone(), base: Some(e.sha.clone()), new: None });
+            out.push(Change { path: p.clone(), base: Some(e.sha.clone()), new: None, filtered: false });
         }
     }
     Ok(out)
@@ -251,14 +284,14 @@ fn staged_changes(base: &HashMap<String, Entry>, index: HashMap<String, Entry>) 
     let mut out: Vec<Change> = base
         .iter()
         .filter(|(p, e)| !index.contains_key(*p) && !e.is_submodule())
-        .map(|(p, e)| Change { path: p.clone(), base: Some(e.sha.clone()), new: None })
+        .map(|(p, e)| Change { path: p.clone(), base: Some(e.sha.clone()), new: None, filtered: false })
         .collect();
     for (path, e) in index {
         let old = base.get(&path);
         if e.is_submodule() || old.is_some_and(|b| b.sha == e.sha) {
             continue;
         }
-        out.push(Change { base: old.map(|b| b.sha.clone()), new: Some(New::Blob(e)), path });
+        out.push(Change { base: old.map(|b| b.sha.clone()), new: Some(New::Blob(e)), path, filtered: false });
     }
     out
 }
@@ -299,7 +332,7 @@ pub fn run(store: &Store, repo: &Repo, a: &Args) -> Res<Value> {
         None => HashMap::new(), // unborn branch: everything is new
     };
     let mut changes =
-        if a.staged { staged_changes(&base, repo.ls_stage()?) } else { worktree_changes(store, &root, &base)? };
+        if a.staged { staged_changes(&base, repo.ls_stage()?) } else { worktree_changes(store, repo, &root, &base)? };
     changes.sort_by(|x, y| x.path.cmp(&y.path));
 
     // Fetch every blob needed with one git process.
@@ -324,6 +357,14 @@ pub fn run(store: &Store, repo: &Repo, a: &Args) -> Res<Value> {
     for c in &changes {
         let path = c.path.as_str();
         let mut skip = |reason: &str| unmapped.push(json!({"path": path, "reason": reason}));
+        if c.filtered {
+            // An indexed file is mapped all the same: against the stored form, which can
+            // list too much, never too little.
+            skip(filtered::REASON);
+            if !matches!(c.new, Some(New::Indexed(_))) {
+                continue;
+            }
+        }
         let old: &[u8] = match (&c.base, blob(&c.base)) {
             (None, _) => b"",
             (Some(_), Some(b)) => b,

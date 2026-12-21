@@ -1,10 +1,12 @@
 //! Git access. The indexed repo is UNTRUSTED: its config and attributes can name programs
 //! (clean filters, textconv, external diff, fsmonitor, hooks). So aigraph only runs git
 //! plumbing that never converts working-tree content (`ls-files`, `ls-tree`, `rev-parse`,
-//! `rev-list`, `cat-file --batch`) and NEVER `git diff` or `git status`. Diffs are computed
-//! here (`diff_lines`). HEAD is read from the git dir, so the freshness gate spawns nothing.
+//! `rev-list`, `cat-file --batch`, `check-attr`) and NEVER `git diff`, `git status` or
+//! `git ls-files -m`, which run the clean filter to compare. Diffs are computed here
+//! (`diff_lines`). HEAD is read from the git dir, so the freshness gate spawns nothing.
 
 use anyhow::{anyhow, bail, Context, Result};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -39,6 +41,15 @@ impl Entry {
     pub fn is_submodule(&self) -> bool {
         self.mode == "160000"
     }
+}
+
+/// The stat git recorded for a working file that was the clean form of `sha`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clean {
+    pub sha: String,
+    pub mtime: i64,
+    /// Modulo 2^32, as git keeps it.
+    pub size: u32,
 }
 
 #[cfg(windows)]
@@ -135,6 +146,7 @@ impl Repo {
             .args(["-c", "core.quotePath=false"])
             .args(["-c", "core.fsmonitor=false"])
             .args(["-c", &format!("core.hooksPath={NULL_DEVICE}")])
+            .args(["-c", &format!("core.attributesFile={NULL_DEVICE}")])
             .args(["-c", "protocol.allow=never"])
             .arg("-C")
             .arg(&self.root)
@@ -200,6 +212,55 @@ impl Repo {
         Ok(parse_entries(&out, |f| {
             (f.len() == 3 && matches!(f[2], "0" | "2")).then(|| (f[0].to_string(), f[1].to_string()))
         }))
+    }
+
+    /// Which of these paths git stores in another form than the working file, and through
+    /// which filter (empty: `ident` or `working-tree-encoding`). `check-attr` only reads
+    /// attributes files; one outside the repo that its config names is not read.
+    pub fn conversions<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<HashMap<String, String>> {
+        let mut child = self
+            .cmd()
+            .args(["check-attr", "-z", "--stdin", "filter", "ident", "working-tree-encoding"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn git check-attr")?;
+        let mut stdin = child.stdin.take().context("git stdin")?;
+        let input: String = paths.flat_map(|p| [p, "\0"]).collect();
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+        let out = child.wait_with_output()?;
+        let _ = writer.join();
+        if !out.status.success() {
+            bail!("git check-attr: {}", out.status);
+        }
+        let mut m = HashMap::new();
+        // `<path>\0<attribute>\0<value>\0`
+        let fields: Vec<Cow<str>> = out.stdout.split(|&b| b == 0).map(String::from_utf8_lossy).collect();
+        for f in fields.chunks_exact(3).filter(|f| !matches!(f[2].as_ref(), "unspecified" | "unset")) {
+            let filter: &mut String = m.entry(f[0].to_string()).or_default();
+            if f[1] == "filter" {
+                *filter = f[2].to_string();
+            }
+        }
+        Ok(m)
+    }
+
+    /// The files git has seen clean, from the stat data in its index. Not among them: an
+    /// entry as young as the index itself (the file may have changed again within the same
+    /// clock tick; git reads those files), and one that git marks as not to be trusted.
+    /// `ls-files -s` only prints the index: it neither stats nor reads a file.
+    pub fn seen_clean(&self) -> Result<HashMap<String, Clean>> {
+        // Its age is taken first: an index written after this only looks older.
+        let index = match std::env::var_os("GIT_INDEX_FILE") {
+            Some(f) => self.root.join(f),
+            None => self.git_dir.join("index"),
+        };
+        let written = std::fs::metadata(index).map(|m| crate::index::mtime_ns(&m)).unwrap_or(0);
+        let mut m = parse_debug(&self.git(&["ls-files", "-s", "-z", "--debug"])?);
+        m.retain(|_, c| c.mtime < written);
+        Ok(m)
     }
 
     /// Commits in `from..to` (for the `behind` field of a stale error).
@@ -272,6 +333,34 @@ fn parse_entries(out: &[u8], pick: impl Fn(&[&str]) -> Option<(String, String)>)
         if let Some((mode, sha)) = pick(&f) {
             m.insert(String::from_utf8_lossy(&rec[tab + 1..]).into_owned(), Entry { mode, sha });
         }
+    }
+    m
+}
+
+/// `ls-files -s -z --debug`: `<mode> <sha> <stage>\t<path>\0` and five lines of stat data.
+/// Git does not promise this format: an entry that does not look like it is left out.
+fn parse_debug(out: &[u8]) -> HashMap<String, Clean> {
+    let entry = |head: &[u8], debug: &[u8]| -> Option<(String, Clean)> {
+        let tab = head.iter().position(|&b| b == b'\t')?;
+        let mut id = std::str::from_utf8(&head[..tab]).ok()?.split(' ').skip(1);
+        let (sha, stage) = (id.next()?, id.next()?);
+        let debug = std::str::from_utf8(debug).ok()?;
+        let line = |name: &str| debug.lines().find_map(|l| l.trim_start().strip_prefix(name));
+        let (sec, nsec) = line("mtime: ")?.split_once(':')?;
+        let size: u32 = line("size: ")?.split('\t').next()?.parse().ok()?;
+        let mtime = i64::from(sec.parse::<u32>().ok()?) * 1_000_000_000 + i64::from(nsec.parse::<u32>().ok()?);
+        // Size 0 is also how git marks an entry it has to read again.
+        (stage == "0" && is_oid(sha) && size > 0).then(|| {
+            (String::from_utf8_lossy(&head[tab + 1..]).into_owned(), Clean { sha: sha.to_string(), mtime, size })
+        })
+    };
+    let mut m = HashMap::new();
+    let mut chunks = out.split(|&b| b == 0);
+    let mut head = chunks.next().unwrap_or_default();
+    for chunk in chunks {
+        let end = chunk.iter().enumerate().filter(|c| *c.1 == b'\n').nth(4).map_or(chunk.len(), |c| c.0 + 1);
+        m.extend(entry(head, &chunk[..end]));
+        head = &chunk[end..];
     }
     m
 }

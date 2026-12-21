@@ -3,6 +3,7 @@
 
 pub mod context;
 pub mod detect_changes;
+pub mod filtered;
 pub mod impact;
 pub mod routes;
 pub mod search;
