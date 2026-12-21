@@ -4,7 +4,7 @@
 //! refs (calls, `new`, JSX renders, callbacks, type uses) and HTTP routes (web call
 //! side and Next.js `app/**/route.ts` serve side).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use tree_sitter::{Node, TreeCursor};
@@ -53,6 +53,7 @@ impl Extractor for EcmaExtractor {
             next_pages: next_route_path(path).is_none() && next_pages_path(path).is_some(),
             wrapped_default: Vec::new(),
             clause_exports: Vec::new(),
+            member_seen: HashSet::new(),
             depth_hit: false,
             tb: tables(self.lang),
             cursor: root.walk(),
@@ -102,6 +103,10 @@ pub(super) enum K {
     TypeArgs,
     /// `{ onError }` in an object literal: a value use.
     Shorthand,
+    /// `{ … }`: its methods are symbols when it is bound to a name (`ecma_objects`).
+    Object,
+    /// `class { … }` as an expression.
+    ClassExpr,
 }
 
 field_ids!(pub(super) struct F {
@@ -144,7 +149,7 @@ fn build_tables(lang: Lang) -> Tables {
             ("non_null_expression", Wrap), ("parenthesized_expression", Wrap),
             ("await_expression", Wrap), ("as_expression", Wrap), ("satisfies_expression", Wrap),
             ("this", This), ("super", This), ("type_arguments", TypeArgs),
-            ("shorthand_property_identifier", Shorthand),
+            ("shorthand_property_identifier", Shorthand), ("object", Object), ("class", ClassExpr),
         ],
     );
     Tables { kinds, f: F::new(&language(lang)) }
@@ -189,6 +194,8 @@ pub(super) struct Walker<'a> {
     pub wrapped_default: Vec<(Option<String>, u32)>,
     /// `export { local as outer }` without a source: (local, outer, line).
     pub clause_exports: Vec<(String, String, u32)>,
+    /// `Member` refs already made: (symbol, owner, receiver).
+    pub member_seen: HashSet<(Option<usize>, String, Option<String>)>,
     depth_hit: bool,
     pub tb: &'static Tables,
     /// One cursor and one child buffer for the whole walk (no allocation per node).
@@ -286,7 +293,7 @@ impl<'a> Walker<'a> {
         self.buf.truncate(base);
     }
 
-    fn children(&mut self, n: Node<'a>, sc: &Scope, depth: u32) {
+    pub(super) fn children(&mut self, n: Node<'a>, sc: &Scope, depth: u32) {
         let (b, e) = self.kids(n);
         for i in b..e {
             let ch = self.at(i);
@@ -353,6 +360,12 @@ impl<'a> Walker<'a> {
                 if let Some(p) = n.child_by_field_id(f.parameter) {
                     self.bind_pattern(p);
                 }
+                self.children(n, sc, depth);
+            }
+            K::Object => self.object_lit(n, sc, depth),
+            K::ClassExpr => self.class_expr(n, sc, depth),
+            K::Member | K::Subscript => {
+                self.member_read(n, sc);
                 self.children(n, sc, depth);
             }
             K::Shorthand => {

@@ -1,7 +1,7 @@
 //! Python extractor: symbols, imports (aliases, relative levels), refs, FastAPI routes
 //! and router wiring, `__all__`, test detection. Imports and HTTP live in `python_http.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use tree_sitter::{Node, TreeCursor};
@@ -42,6 +42,7 @@ impl Extractor for PythonExtractor {
             is_init: path.rsplit('/').next() == Some("__init__.py"),
             depth_hit: false,
             all_unknown: false,
+            member_seen: HashSet::new(),
             pending_handlers: Vec::new(),
             cursor: root.walk(),
             buf: Vec::with_capacity(256),
@@ -76,6 +77,8 @@ pub(super) enum K {
     Identifier,
     Attribute,
     Subscript,
+    /// `Color.RED` in a `case` pattern.
+    DottedName,
     Paren,
     Await,
     Str,
@@ -116,6 +119,7 @@ fn tables() -> &'static Tables {
                 ("generator_expression", Comprehension), ("for_in_clause", ForInClause),
                 ("as_pattern", AsPattern), ("named_expression", NamedExpr),
                 ("identifier", Identifier), ("attribute", Attribute), ("subscript", Subscript),
+                ("dotted_name", DottedName),
                 ("parenthesized_expression", Paren), ("await", Await), ("string", Str),
                 ("concatenated_string", ConcatStr), ("decorator", Decorator),
                 ("keyword_argument", KeywordArg), ("comment", Comment), ("argument_list", ArgList),
@@ -153,6 +157,8 @@ pub(super) struct Walker<'a> {
     depth_hit: bool,
     /// `__all__` is computed or changed by a method: its value is not known.
     pub all_unknown: bool,
+    /// `Member` refs already made: (symbol, owner, receiver).
+    pub member_seen: HashSet<(Option<usize>, String, Option<String>)>,
     /// `add_api_route(path, handler)`: (route index, handler name) resolved at the end.
     pub pending_handlers: Vec<(usize, String)>,
     /// One cursor and one child buffer for the whole walk (no allocation per node).
@@ -161,7 +167,7 @@ pub(super) struct Walker<'a> {
 }
 
 /// Bare callables and annotation names that are never project symbols.
-const BUILTINS: &[&str] = &[
+pub(super) const BUILTINS: &[&str] = &[
     "print", "len", "str", "int", "float", "bool", "bytes", "dict", "list", "set", "frozenset",
     "tuple", "isinstance", "issubclass", "getattr", "setattr", "hasattr", "delattr", "range",
     "enumerate", "zip", "map", "filter", "sorted", "reversed", "min", "max", "sum", "any", "all",
@@ -288,6 +294,10 @@ impl<'a> Walker<'a> {
             K::ExprStmt if sc.kind != ScopeKind::Function => self.top_statement(n, sc, depth),
             K::Assignment | K::AugAssignment => self.assignment(n, sc, sc.sym, depth),
             K::Call => self.call(n, sc, sc.sym, depth),
+            K::Attribute | K::Subscript | K::DottedName => {
+                self.member_read(n, sc.sym);
+                self.children(n, sc, depth);
+            }
             K::Type => self.type_refs(n, sc.sym, depth),
             K::For => {
                 if let Some(l) = self.fld(n, f.left) {
@@ -590,7 +600,7 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn is_local(&self, name: &str) -> bool {
+    pub fn is_local(&self, name: &str) -> bool {
         self.locals.iter().rev().any(|f| f.iter().any(|x| x == name))
     }
 

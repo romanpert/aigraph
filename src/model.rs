@@ -108,6 +108,9 @@ pub enum RefKind {
     Render,
     /// A name used as a value (passed as callback, assigned), not called.
     Reference,
+    /// `Color.RED` read: `name` is the owner (`Color`), `receiver` the path to it. It links only
+    /// where the owner is an enum, because the extractor cannot tell what an imported name is.
+    Member,
 }
 
 /// A use of a name inside a symbol. `name` is the last identifier, `receiver` the

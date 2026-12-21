@@ -126,6 +126,7 @@ pub fn ref_kind_str(k: RefKind) -> &'static str {
         RefKind::Instantiate => "instantiate",
         RefKind::Render => "render",
         RefKind::Reference => "reference",
+        RefKind::Member => "member",
     }
 }
 
@@ -421,6 +422,9 @@ fn apply_options(cfg: &mut TsCfg, v: &serde_json::Value, dir: &str) {
 /// Re-exports followed from an import to the definition (contract rule 2).
 const MAX_HOPS: u32 = 5;
 
+/// Python bases that make a class an enum, as the last part of the name.
+const ENUM_BASES: [&str; 8] = ["Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "ReprEnum", "TextChoices", "IntegerChoices"];
+
 /// What a name that is unique in the repo may be, by how it is used.
 const FALLBACK: [&[SymbolKind]; 5] = [
     &[SymbolKind::Class, SymbolKind::Interface],
@@ -507,7 +511,7 @@ impl Ctx {
         c.read_symbols(conn, "", &[])?;
         c.read_imports(conn, "", &[])?;
         for i in 0..c.syms.len() {
-            if !c.syms[i].is_module {
+            if !c.syms[i].is_module && !c.is_object_key(i) {
                 // Two of a kind already mean "not unique": keep the list short.
                 let v = c.by_name.entry(c.syms[i].name.clone()).or_default();
                 if v.iter().filter(|&&s| c.syms[s].kind == c.syms[i].kind).count() < 2 {
@@ -843,8 +847,10 @@ impl Ctx {
             for v in mem.values() {
                 for &s in v {
                     let k = self.syms[s].kind;
+                    // `export default { … }` is a variable named `(default)`.
+                    let object = k == SymbolKind::Variable && self.syms[s].name == "(default)";
                     if self.syms[s].exported
-                        && matches!(k, SymbolKind::Component | SymbolKind::Function | SymbolKind::Class)
+                        && (object || matches!(k, SymbolKind::Component | SymbolKind::Function | SymbolKind::Class))
                     {
                         exported.push(s);
                     }
@@ -1148,12 +1154,16 @@ impl Ctx {
     fn scope_lookup(&self, file: usize, from: Option<usize>, name: &str) -> Option<usize> {
         let mut s = from;
         let mut first = true;
+        // In a method of an object literal (and the objects around it), the other keys are not names.
+        let mut in_object = false;
         while let Some(i) = s {
             let sym = &self.syms[i];
             if sym.is_module {
                 break;
             }
-            let is_class = matches!(sym.kind, SymbolKind::Class | SymbolKind::Interface);
+            let var_parent = sym.parent.is_some_and(|p| self.syms[p].kind == SymbolKind::Variable);
+            in_object = (in_object && sym.kind == SymbolKind::Variable) || (sym.kind == SymbolKind::Method && var_parent);
+            let is_class = matches!(sym.kind, SymbolKind::Class | SymbolKind::Interface) || (in_object && !first);
             if !is_class || first {
                 if let Some(v) = self.members.get(&i).and_then(|m| m.get(name)) {
                     return Some(v[0]);
@@ -1246,8 +1256,19 @@ impl Ctx {
             })
     }
 
+    /// A function at a key of an object literal: found through its object, never by its name
+    /// alone (`format`, `get`, `threads` are keys of a hundred objects).
+    fn is_object_key(&self, i: usize) -> bool {
+        self.syms[i].kind == SymbolKind::Method && self.syms[i].parent.is_some_and(|p| self.syms[p].kind == SymbolKind::Variable)
+    }
+
     /// Rule 2 for one ref.
     fn resolve_ref(&self, file: usize, from: Option<usize>, name: &str, receiver: Option<&str>, kind: &str) -> Option<(usize, Conf)> {
+        if kind == "member" {
+            // `Color.RED` reads `Color`, but only an enum is read that way.
+            let hit = self.resolve_as(file, from, name, receiver, &[SymbolKind::Class, SymbolKind::Enum])?;
+            return (self.is_enum(hit.0) && Some(hit.0) != from).then_some(hit);
+        }
         let fallback_kinds = FALLBACK[match (kind, receiver.is_some()) {
             ("instantiate" | "inherits", _) => 0,
             ("render", _) => 1,
@@ -1255,6 +1276,17 @@ impl Ctx {
             ("call", true) => 3,
             _ => 4,
         }];
+        self.resolve_as(file, from, name, receiver, fallback_kinds)
+    }
+
+    fn is_enum(&self, s: usize) -> bool {
+        let sym = &self.syms[s];
+        sym.kind == SymbolKind::Enum
+            || (sym.kind == SymbolKind::Class
+                && sym.bases.iter().filter_map(|b| base_name(b)).any(|b| ENUM_BASES.contains(&b.rsplit('.').next().unwrap_or(b))))
+    }
+
+    fn resolve_as(&self, file: usize, from: Option<usize>, name: &str, receiver: Option<&str>, fallback_kinds: &[SymbolKind]) -> Option<(usize, Conf)> {
         let Some(rcv) = receiver.filter(|r| !r.is_empty()) else {
             if let Some(r) = self.bind(file, name) {
                 if let Some(s) = r.sym {
@@ -1570,7 +1602,7 @@ fn write_refs(tx: &Transaction, refs: &[RefRow], resolved: Vec<Option<(i64, Conf
             st.edges_deleted += 1;
         }
         if let Some((dst, conf)) = new {
-            ins.execute(params![r.from, dst, r.kind, r.line, conf, r.file_id, r.id])?;
+            ins.execute(params![r.from, dst, static_kind(&r.kind), r.line, conf, r.file_id, r.id])?;
             st.edges_inserted += 1;
         }
     }

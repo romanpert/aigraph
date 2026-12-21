@@ -82,13 +82,13 @@ fn fact(r: &mut Rng, path: &str, rare: bool) -> String {
 
 fn common(r: &mut Rng, path: &str) -> String {
     let py = path.ends_with(".py");
-    match r.below(if py { 16 } else { 14 }) {
+    match r.below(20) {
         0 | 1 => {
             let bases = match r.below(4) {
                 0 => String::new(),
                 1 => format!(" bases={}", r.pick(CLASSES)),
                 2 => format!(" bases={},{}", r.pick(CLASSES), r.pick(&["a.K", "x.L", "x", "y"])),
-                _ => format!(" bases={}", r.pick(&["a.K", "b.L", "x", "y", "x.K"])),
+                _ => format!(" bases={}", r.pick(&["a.K", "b.L", "x", "y", "x.K", "Enum", "enum.Enum"])),
             };
             format!("def class {} # #{bases}{}", r.pick(CLASSES), if r.one_in(2) { " exported" } else { "" })
         }
@@ -124,6 +124,12 @@ fn common(r: &mut Rng, path: &str) -> String {
         },
         13 => format!("route call {} /{}{} line=#", r.pick(&["GET", "GET", "WS", "ANY"]), r.pick(&["u", "p/u", "q/v", "p/q/u", "u/7"]), from(r)),
         14 => format!("all {} {}", r.pick(LOCALS), r.pick(FUNCS)),
+        // Enum reads: what is read is an enum by its kind or by its base.
+        16 => format!("ref member {} #{}{}", r.pick(CLASSES), r.pick(&["", "", " recv=a", " recv=x", " recv=pkg.a", " recv=a.K"]), from(r)),
+        17 => format!("def enum {} # #{}", r.pick(CLASSES), if r.one_in(2) { " exported" } else { "" }),
+        // A key of an object literal: found through its object, not by its name.
+        18 => format!("def variable {} # #", r.pick(&["O", "P"])),
+        19 => format!("def method {}.{} # #", r.pick(&["O", "P"]), r.pick(FUNCS)),
         _ => format!("ref reference {} # recv={}", r.pick(&["K", "L", "f"]), r.pick(RECEIVERS)),
     }
 }
@@ -154,6 +160,7 @@ fn text(lines: &[Line]) -> String {
 /// Symbols before what names them: the fake extractor finds a parent among those already read.
 fn order(lines: &mut [Line]) {
     let rank = |l: &Line| match l {
+        Line::Fact(f) if f.starts_with("def variable") => 0,
         Line::Fact(f) if f.starts_with("def class") && !f.contains('.') => 0,
         Line::Fact(f) if f.starts_with("def class") && !f.split(' ').nth(2).unwrap().contains('.') => 0,
         Line::Fact(f) if f.starts_with("def") => 1,
@@ -172,7 +179,7 @@ fn edit(r: &mut Rng, path: &str, lines: &mut Vec<Line>, rare: bool) -> &'static 
         }
         2 | 3 => {
             let f = fact(r, path, rare);
-            let i = if f.starts_with("def class") { 0 } else { lines.len() };
+            let i = if f.starts_with("def class") || f.starts_with("def variable") { 0 } else { lines.len() };
             lines.insert(i, Line::Fact(f));
             "add"
         }
@@ -229,6 +236,8 @@ struct Seen {
     whole: usize,
     /// In parts, with files that came or went.
     moved: usize,
+    /// Reads of enum members that ended with an edge.
+    members: usize,
 }
 
 /// One random repo and `steps` edits. `Err` says what differed first.
@@ -297,7 +306,9 @@ fn story(seed: u64, steps: usize) -> Result<Seen, String> {
             return Err(format!("seed {seed} ({mode}): {}\n{}{}{src}", log.join("\n  "), only(&a, &b, "update only:"), only(&b, &a, "full only:  ")));
         }
     }
-    seen.edges = dump(&repo.db()).iter().filter(|l| l.starts_with("edge")).count();
+    let last = dump(&repo.db());
+    seen.edges = last.iter().filter(|l| l.starts_with("edge")).count();
+    seen.members = last.iter().filter(|l| l.starts_with("ref ") && l.contains(" member ") && l.ends_with(" 1")).count();
     Ok(seen)
 }
 
@@ -312,8 +323,10 @@ fn update_leaves_the_graph_of_a_full_index() {
     }
     let sum = |f: fn(&Seen) -> usize| out.iter().filter_map(|r| r.as_ref().ok()).map(f).sum::<usize>();
     let (edges, partial, whole, moved) = (sum(|s| s.edges), sum(|s| s.partial), sum(|s| s.whole), sum(|s| s.moved));
-    println!("{seeds} stories of {steps} edits: {edges} edges, {partial} updates in parts ({moved} with files that came or went), {whole} with the whole graph");
+    let members = sum(|s| s.members);
+    println!("{seeds} stories of {steps} edits: {members} reads of enum members linked, {edges} edges, {partial} updates in parts ({moved} with files that came or went), {whole} with the whole graph");
     assert!(partial > 2 * seeds as usize && moved > seeds as usize / 2 && whole > seeds as usize, "one path went untested: {partial} in parts, {whole} whole");
+    assert!(members > seeds as usize / 2, "only {members} enum reads linked in {seeds} repos: the generator does not test them");
     assert!(edges > 40 * seeds as usize, "only {edges} edges in {seeds} repos: the generator links nothing");
 }
 
@@ -371,4 +384,28 @@ fn a_name_in_the_middle_of_a_receiver_follows_what_it_names() {
     let user = "import c c line=1\ndef function u 2 9\nref call foo 3 from=u recv=c.X\n";
     let pass = |m: &str| format!("import X {m} imported=X line=1\n");
     same_after(&[TWO_X[0], TWO_X[1], ("c.py", &pass("a")), ("d.py", user)], &[("c.py", &pass("b")), ("c.py", &pass("a"))]);
+}
+
+#[test]
+fn a_class_that_becomes_an_enum_is_read_by_what_reads_a_member_of_it() {
+    let user = "import Color a imported=Color line=1\ndef function u 2 9\nref member Color 3 from=u\n";
+    let class = |def: &str| format!("{def}\n");
+    let files = [("a.py", &*class("def class Color 1 9")), ("d.py", user), ("e.ts", "def class Color 1 2\n")];
+    same_after(&files, &[("a.py", &class("def class Color 1 9 bases=Enum")), ("a.py", &class("def class Color 1 9")), ("a.py", &class("def enum Color 1 9"))]);
+}
+
+#[test]
+fn an_enum_that_moves_between_files_is_followed_by_the_reads_of_its_members() {
+    let user = "import Color a imported=Color line=1\ndef function u 2 9\nref member Color 3 from=u\n";
+    let pass = |m: &str| format!("import Color {m} imported=Color line=1\n");
+    let enum_ = "def class Color 1 9 bases=Enum exported\n";
+    same_after(&[("a.py", enum_), ("b.py", enum_), ("c.py", &pass("a")), ("d.py", &user.replace("import Color a", "import Color c"))], &[("c.py", &pass("b")), ("c.py", &pass("a"))]);
+}
+
+#[test]
+fn a_key_of_an_object_does_not_make_a_method_name_ambiguous() {
+    let user = "def function u 2 9\nref call g 3 from=u recv=x\n";
+    let holder = |kind: &str| format!("def {kind} P 1 9\ndef method P.g 2 3\n");
+    let files = [("a.py", "def class K 1 9\ndef method K.g 2 3\n"), ("d.py", user), ("p.py", &*holder("class"))];
+    same_after(&files, &[("p.py", &holder("variable")), ("p.py", &holder("class"))]);
 }

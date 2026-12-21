@@ -287,6 +287,26 @@ pub fn is_capitalized(name: &str) -> bool {
     name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
 }
 
+/// A name that reads as a class or an enum: `Color`, `C`; not `RED`, `color`.
+pub fn is_enum_like(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.first().is_some_and(|c| c.is_ascii_uppercase()) && (b.len() == 1 || b.iter().any(|c| c.is_ascii_lowercase()))
+}
+
+/// The owner in a read of `owner.member`, given what is left of the dot: `mod.Color` gives
+/// (`Color`, `mod`). `None` unless every part is a plain name and the last reads as a class.
+pub fn member_owner(chain: &str) -> Option<(&str, Option<&str>)> {
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80);
+    if !chain.split('.').all(plain) {
+        return None;
+    }
+    let (recv, name) = match chain.rsplit_once('.') {
+        Some((r, n)) => (Some(r), n),
+        None => (None, chain),
+    };
+    is_enum_like(name).then_some((name, recv))
+}
+
 /// `kind_id → K` for every node kind of the grammar whose name is in `pairs`
 /// (aliases share a name with several ids, so all ids are scanned). Dispatching on
 /// this table instead of `Node::kind()` strings is the hot path of every walker.

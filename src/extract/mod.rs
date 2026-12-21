@@ -6,9 +6,11 @@ mod ecma;
 mod ecma_http;
 mod ecma_modules;
 mod ecma_noise;
+mod ecma_objects;
 mod ecma_refs;
 mod python;
 mod python_http;
+mod python_members;
 
 pub use ecma::EcmaExtractor;
 pub use python::PythonExtractor;
