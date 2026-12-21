@@ -1153,12 +1153,16 @@ impl Ctx {
     fn scope_lookup(&self, file: usize, from: Option<usize>, name: &str) -> Option<usize> {
         let mut s = from;
         let mut first = true;
+        // In a method of an object literal (and the objects around it), the other keys are not names.
+        let mut in_object = false;
         while let Some(i) = s {
             let sym = &self.syms[i];
             if sym.is_module {
                 break;
             }
-            let is_class = matches!(sym.kind, SymbolKind::Class | SymbolKind::Interface);
+            let var_parent = sym.parent.is_some_and(|p| self.syms[p].kind == SymbolKind::Variable);
+            in_object = (in_object && sym.kind == SymbolKind::Variable) || (sym.kind == SymbolKind::Method && var_parent);
+            let is_class = matches!(sym.kind, SymbolKind::Class | SymbolKind::Interface) || (in_object && !first);
             if !is_class || first {
                 if let Some(v) = self.members.get(&i).and_then(|m| m.get(name)) {
                     return Some(v[0]);

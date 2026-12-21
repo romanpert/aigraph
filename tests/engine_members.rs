@@ -1,6 +1,6 @@
 //! `Color.RED` reads link to the enum, and only to an enum (rule 2, kind `member`).
 mod engine_support;
-use engine_support::{callers, TestRepo};
+use engine_support::{callers, graph, TestRepo};
 
 /// `enum_file` defines `Color`; `b.py` reads a member of it as `use` does.
 fn repo(enum_file: &str, import: &str, read: &str) -> TestRepo {
@@ -128,4 +128,20 @@ fn an_enum_member_read_links_the_reader_to_the_enum_in_both_languages() {
         ("app/use.py", "from app import c\ndef f(x):\n    return x == c.Color.RED\n"),
     ];
     assert_eq!(real(&py, "Color", "app/c.py"), ["f:reference:exact"]);
+}
+
+#[test]
+fn a_method_of_an_object_does_not_see_its_sibling_keys_as_names() {
+    let src = "export function tuft() {}\nexport const K = {\n  tuft: () => tuft(),\n  other() { return tuft(); },\n  nested: { deep() { tuft(); } },\n  inner() { function h() {} h(); },\n};\n";
+    let r = TestRepo::new();
+    r.write("src/k.ts", src);
+    r.commit("init");
+    let opts = Opts { extractors: Extractors(aigraph::extract::for_lang), ..r.opts() };
+    run_cmd(&opts, &Cmd::Index { full: true }).unwrap();
+    let g = graph(&r);
+    for from in ["K.tuft", "K.other", "K.nested.deep"] {
+        assert!(g.iter().any(|e| e.starts_with(&format!("src/k.ts:{from} call src/k.ts:tuft exact"))), "{from} in {g:#?}");
+    }
+    assert!(g.iter().any(|e| e.starts_with("src/k.ts:K.inner call src/k.ts:K.inner.h exact")), "{g:#?}");
+    assert!(!g.iter().any(|e| e.contains("call src/k.ts:K.") && !e.contains("K.inner.h")), "{g:#?}");
 }
