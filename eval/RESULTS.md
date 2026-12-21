@@ -1,0 +1,47 @@
+# Results, phase 1 (2026-12-21)
+
+Repo measured: a private monorepo (Python + TypeScript), 11,285 code files, 239,495 symbols,
+673,875 edges. The 20 symbols were fixed before any result existed; the file that names them
+is not in this repo.
+
+## Accuracy: 20 symbols, checked one by one
+
+Same commit for the three columns. "Files" = files with at least one link to the symbol.
+Truth = every whole-word mention in the code, read by hand and discarded only when it is a
+comment, a string, or another symbol with the same name. For the largest case (639 files),
+truth = the files whose `import` statement brings it from its module.
+
+| | aigraph | code-review-graph |
+|---|---|---|
+| Symbols with every file found | 20 of 20 | 5 of 20 (all with 0, 1 or 2 files) |
+| Symbols with a wrong file | 0 | 2 |
+
+- Not found by aigraph, on purpose documented: two names written as strings in tests
+  (`monkeypatch.setattr(mod, "name", …)` and a table of names). No tool links them.
+- GitNexus gave no answer for any of the 20: its index was damaged that day
+  (`FTS_READER_UNREPAIRABLE`), so it is **not compared**, neither for nor against.
+- The unit is the file, not each call site. Twenty symbols do not measure recall in general:
+  known losses are in the README.
+- The comparison found two real bugs in aigraph, fixed with tests: importers of a module
+  brought through its package (`from pkg import mod`) were missing from `context`, and every
+  HTTP and inheritance edge had line 0.
+
+## Speed
+
+| | Linux VM, 6 of 12 cores, load 4, index in RAM | Windows PC, CPU at 95–100 % from other work | Target |
+|---|---|---|---|
+| Full index | 8.2–8.7 s (n=3) | 26.6 s median (n=3) | < 30 s |
+| One-file update | 589 ms median, 729 max (n=9) | 1.8–2.9 s | < 1 s |
+| Update, nothing changed | 82 ms | 630 ms | – |
+| `query` | 23–37 ms | 98 ms | < 150 ms |
+| `context`, hub symbol | 32 ms | 208 ms | < 150 ms |
+| `impact`, hub symbol | 112 ms | 236 ms | < 150 ms |
+| `detect-changes` | 45 ms (tiny diff) | 2.5 s | – |
+
+Not measured: an idle Windows PC, and the VM with the index on its disk.
+
+## Security
+
+The hostile-repo suite passes on Windows and on Linux (real symlinks). The Linux
+binary was also run against a hostile repo from inside an agent platform that uses it, with the
+positive controls firing: nothing in the repo was executed.

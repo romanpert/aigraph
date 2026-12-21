@@ -1,0 +1,17 @@
+sym Variable MAX_POSTS 4-4 parent=- exported sig="MAX_POSTS = 2000"
+sym Variable _CACHE_TTL 5-5 parent=- sig="_CACHE_TTL = 30"
+sym Variable router 6-6 parent=- exported sig="router = APIRouter(prefix=\"/x\")"
+sym Class PieceIn 10-29 parent=- exported bases=["BaseModel", "Generic[T]"] doc="Una pieza «con comillas»." sig="class PieceIn(BaseModel, Generic[T], metaclass=Meta):"
+sym Variable PieceIn.LIMIT 16-16 parent=PieceIn exported sig="LIMIT = 10"
+sym Class PieceIn.Config 18-21 parent=PieceIn exported sig="class Config:"
+sym Class PieceIn.Config.Deep 19-21 parent=PieceIn.Config exported sig="class Deep:"
+sym Method PieceIn.Config.Deep.third 20-21 parent=PieceIn.Config.Deep exported sig="def third(self):"
+sym Method PieceIn.title 23-25 parent=PieceIn exported decorators=["property"] sig="def title(self) -> str:"
+sym Method PieceIn.title#2 27-29 parent=PieceIn exported decorators=["title.setter"] sig="def title(self, value: str) -> None:"
+sym Function load_pieces 32-38 parent=- exported doc="Load the pieces." sig="async def load_pieces("
+sym Function load_pieces.shape 36-37 parent=load_pieces sig="def shape(row):"
+sym Function _private 41-42 parent=- sig="def _private():"
+import local=BaseModel module=pydantic imported=BaseModel level=0 line=2
+ref Instantiate APIRouter recv=- from=router line=6
+ref Call shape recv=- from=load_pieces line=38
+router router into=- prefix=/x line=6

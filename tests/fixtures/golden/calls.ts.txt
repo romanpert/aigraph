@@ -1,0 +1,20 @@
+sym Variable BASE 3-3 parent=- sig="const BASE = \"api/v1/academy/compliance\";"
+sym Variable ROOT 4-4 parent=- sig="const ROOT = `${BASE}/courses`;"
+sym Function useRegister 6-8 parent=- exported sig="export function useRegister() {"
+sym Function report 10-11 parent=- exported sig="export const report = (courseId: string) =>"
+sym Function create 13-20 parent=- exported sig="export async function create(body: unknown) {"
+sym Function list 22-22 parent=- exported sig="export const list = () => api.get(BASE);"
+import local=api module=@/lib/api imported=api level=0 line=1
+ref Call useQuery recv=- from=useRegister line=7
+ref Reference Register recv=- from=useRegister line=7
+ref Call apiBase recv=- from=create line=15
+ref Reference method recv=- from=create line=16
+ref Reference url recv=- from=create line=17
+ref Reference BASE recv=- from=list line=22
+route Call GET api/v1/academy/compliance/ai-literacy router=- prefix=- from=useRegister line=7
+route Call GET api/v1/academy/compliance/courses/${courseId}/fundae router=- prefix=- from=report line=11
+route Call POST /api/academy/auth/exchange router=- prefix=- from=create line=14
+route Call ANY /api/v1/health router=- prefix=- from=create line=15
+route Call ANY /api/v1/items/${id} router=- prefix=- from=create line=16
+route Call DELETE api/v1/items/1 router=- prefix=- from=create line=19
+route Call GET api/v1/academy/compliance router=- prefix=- from=list line=22

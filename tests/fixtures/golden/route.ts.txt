@@ -1,0 +1,8 @@
+sym Function handle 3-5 parent=- exported sig="async function handle(req: Request) {"
+sym Function GET 7-9 parent=- exported sig="export async function GET(req: Request) {"
+import local=relay module=../_shared imported=relay level=0 line=1
+ref Call relay recv=- from=handle line=4
+ref Call handle recv=- from=GET line=8
+route Serve GET /api/foo/{id} router=- prefix=- from=GET line=7
+route Serve POST /api/foo/{id} router=- prefix=- from=handle line=11
+exports ["POST"]

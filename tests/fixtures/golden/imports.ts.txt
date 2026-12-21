@@ -1,0 +1,19 @@
+sym Component Lazy 10-10 parent=- sig="const Lazy = dynamic(() => import(\"./Lazy\"));"
+sym Function load 12-15 parent=- exported sig="async function load() {"
+import local=React module=react imported=default level=0 line=1
+import local=useS module=react imported=useState level=0 line=1
+import local=FC module=react imported=FC level=0 line=1
+import local=geo module=@/lib/geo imported=* level=0 line=2
+import local= module=./styles.css imported=- level=0 line=3
+import local=Piece module=@/types/piece imported=Piece level=0 line=4
+import local=client module=@/lib/api imported=api level=0 line=5 reexport
+import local=* module=./barrel imported=* level=0 line=6 reexport
+import local=ns module=./ns imported=* level=0 line=7 reexport
+import local=fs module=node:fs imported=* level=0 line=8
+import local=join module=path imported=join level=0 line=9
+import local=res module=path imported=resolve level=0 line=9
+import local= module=./Lazy imported=- level=0 line=10
+import local=mod module=./heavy imported=* level=0 line=13
+ref Call dynamic recv=- from=Lazy line=10
+ref Call run recv=mod from=load line=14
+exports ["default", "fs"]

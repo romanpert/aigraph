@@ -1,0 +1,25 @@
+sym Interface Props 3-5 parent=- exported bases=["Base", "Extra<string>"] sig="export interface Props extends Base, Extra<string> {"
+sym TypeAlias Status 7-7 parent=- exported sig="export type Status = \"ok\" | \"error\";"
+sym Enum Level 9-12 parent=- sig="enum Level {"
+sym Component PieceCard 18-20 parent=- exported doc="A card for one piece." sig="export function PieceCard({ id }: Props) {"
+sym Component Toolbar 22-22 parent=- exported sig="export const Toolbar = ({ onSave }: { onSave: () => void }) => <button onClick={onSave}>ok</button>;"
+sym Component Row 24-26 parent=- sig="const Row = memo(function Row({ id }: Props) {"
+sym Component Board 28-36 parent=- exported bases=["Component", "Disposable"] sig="export class Board extends Component<Props> implements Disposable {"
+sym Method Board.handleClick 30-32 parent=Board exported sig="handleClick = () => {"
+sym Method Board.render 33-35 parent=Board exported sig="render() {"
+sym Function useLevel 38-41 parent=- exported sig="export function useLevel() {"
+sym Function useLevel.inner 39-39 parent=useLevel sig="const inner = () => Level.Low;"
+sym Variable LIMIT 43-43 parent=- exported sig="export const LIMIT = 10;"
+sym Component Page 45-47 parent=- exported sig="export default function Page() {"
+import local=Component module=react imported=Component level=0 line=1
+import local=memo module=react imported=memo level=0 line=1
+ref Reference Props recv=- from=PieceCard line=18
+ref Call memo recv=- from=Row line=24
+ref Reference Props recv=- from=Row line=24
+ref Render PieceCard recv=- from=Row line=25
+ref Reference Props recv=- from=Board line=28
+ref Call setState recv=this from=Board.handleClick line=31
+ref Render Row recv=- from=Board.render line=34
+ref Call inner recv=- from=useLevel line=40
+ref Render Toolbar recv=- from=Page line=46
+ref Reference save recv=- from=Page line=46

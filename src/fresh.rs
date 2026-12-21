@@ -1,0 +1,291 @@
+//! The stamp and the gate. Every read goes through `ready()`: it compares the stamp with
+//! HEAD and the working tree, updates incrementally (default) or refuses with exit 3.
+//!
+//! Cheap by design, no process spawned when nothing changed: HEAD is read from the git
+//! dir; files are compared by mtime+size (then content sha1 only for those that moved);
+//! new files are noticed through directory mtimes (an entry added or removed changes its
+//! directory's mtime), which triggers a re-listing.
+
+use crate::error::{Fail, Res};
+use crate::git::Repo;
+use crate::index::{self, Extractors, Listing, Report};
+use crate::quick_stat::quick_stat;
+use crate::safe_fs::Root;
+use crate::store::{self, Stamp, Store};
+use rayon::prelude::*;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default)]
+pub struct Opts {
+    pub dir: PathBuf,
+    pub db: Option<PathBuf>,
+    pub org: Option<String>,
+    pub no_update: bool,
+    pub extractors: Extractors,
+}
+
+pub struct Ready {
+    pub repo: Repo,
+    pub store: Store,
+    pub stamp: Stamp,
+    pub fresh: bool,
+    pub updated: Option<Report>,
+}
+
+impl Ready {
+    pub fn index_json(&self) -> Value {
+        self.stamp.to_json(self.fresh)
+    }
+}
+
+pub fn db_path(repo: &Repo, opts: &Opts) -> PathBuf {
+    if let Some(p) = &opts.db {
+        return p.clone();
+    }
+    if let Ok(p) = std::env::var("AIGRAPH_DB") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    repo.git_dir.join("aigraph").join("index.db")
+}
+
+pub fn open_repo(opts: &Opts) -> Res<Repo> {
+    Repo::discover(&opts.dir).map_err(|e| Fail::usage(format!("{e:#}")))
+}
+
+/// What differs between the store and the working tree.
+#[derive(Debug, Default)]
+pub struct Drift {
+    pub head: Option<String>,
+    pub head_changed: bool,
+    /// Indexed-language files whose content changed, appeared or disappeared.
+    pub changed: Vec<String>,
+    /// Files whose stat moved but content did not (stat cache refresh only).
+    pub touched: usize,
+    /// A fresh listing, when directory mtimes said the file set may have changed.
+    pub listing: Option<Vec<String>>,
+    pub dirs_moved: bool,
+}
+
+impl Drift {
+    pub fn is_fresh(&self) -> bool {
+        !self.head_changed && self.changed.is_empty()
+    }
+}
+
+/// Time since the start of a phase, on stderr, when `AIGRAPH_TRACE` is set.
+pub fn tracer(phase: &'static str) -> impl Fn(&str) {
+    let on = std::env::var_os("AIGRAPH_TRACE").is_some();
+    let t = std::time::Instant::now();
+    move |what| {
+        if on {
+            eprintln!("{phase} {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
+
+/// Compare the store with HEAD and the working tree. Read-only.
+pub fn drift(repo: &Repo, store: &Store, stamp: &Stamp) -> Res<Drift> {
+    let lap = tracer("gate");
+    let mut d = Drift { head: repo.head()?, ..Default::default() };
+    d.head_changed = d.head != stamp.head_commit;
+    let conn = &store.conn;
+    let mut tracked: Vec<(String, i64, i64, String)> = Vec::new();
+    {
+        let mut st = conn.prepare(
+            "SELECT path, mtime_ns, size, blob_sha FROM files
+             UNION ALL SELECT path, mtime_ns, size, blob_sha FROM unmapped WHERE lang IS NOT NULL",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            ))
+        })?;
+        for row in rows {
+            tracked.push(row?);
+        }
+    }
+    lap("head + stored stats");
+    let root = &repo.root;
+    let safe = Root::new(root);
+    let moved: Vec<(String, bool)> = tracked
+        .par_iter()
+        .filter_map(|(p, mtime, size, sha)| {
+            if safe.quick_same(p, *mtime, *size) {
+                return None;
+            }
+            match safe.stat(p) {
+                Err(_) => Some((p.clone(), true)),
+                Ok(m) => {
+                    if index::mtime_ns(&m) == *mtime && m.len() as i64 == *size {
+                        return None;
+                    }
+                    let same = index::content_sha(&safe, p, &m) == *sha;
+                    Some((p.clone(), !same))
+                }
+            }
+        })
+        .collect();
+    for (p, real) in moved {
+        if real {
+            d.changed.push(p);
+        } else {
+            d.touched += 1;
+        }
+    }
+    lap("file stats");
+    let mut dirs: Vec<(String, i64)> = Vec::new();
+    {
+        let mut st = conn.prepare("SELECT path, mtime_ns FROM dirs")?;
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            dirs.push(row?);
+        }
+    }
+    d.dirs_moved = dirs.is_empty()
+        || dirs.par_iter().any(|(p, m)| {
+            let p = root.join(p);
+            let now = quick_stat(&p).map(|x| x.0).or_else(|| std::fs::metadata(&p).ok().map(|x| index::mtime_ns(&x)));
+            now != Some(*m)
+        });
+    lap("dir stats");
+    if d.dirs_moved {
+        let listing = index::discover(repo)?;
+        let known: HashSet<String> = {
+            let mut st = conn.prepare("SELECT path FROM files UNION ALL SELECT path FROM unmapped")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let now: HashSet<&str> = listing.iter().map(String::as_str).collect();
+        let already: HashSet<String> = d.changed.iter().cloned().collect();
+        for p in &listing {
+            if !known.contains(p) && crate::model::Lang::from_path(p).is_some() && !already.contains(p) {
+                d.changed.push(p.clone());
+            }
+        }
+        for p in &known {
+            if !now.contains(p.as_str()) && crate::model::Lang::from_path(p).is_some() && !already.contains(p) {
+                d.changed.push(p.clone());
+            }
+        }
+        d.listing = Some(listing);
+    }
+    lap("done");
+    d.changed.sort();
+    d.changed.dedup();
+    Ok(d)
+}
+
+fn stale(stamp: Option<&Stamp>, repo: &Repo, d: Option<&Drift>, why: &str) -> Fail {
+    let head = d.and_then(|d| d.head.clone()).or_else(|| repo.head().ok().flatten());
+    let behind = match (stamp.and_then(|s| s.head_commit.clone()), head.clone()) {
+        (Some(a), Some(b)) if a != b => repo.count_commits(&a, &b),
+        _ => Some(0),
+    };
+    Fail::new("stale", 3, why.to_string())
+        .with("index", stamp.map(|s| s.to_json(false)).unwrap_or(Value::Null))
+        .with("head", json!(head))
+        .with("behind", json!(behind))
+        .with("changed_files", json!(d.map(|d| d.changed.len()).unwrap_or(0)))
+        .with("fix", json!(if stamp.is_some() { "aigraph update" } else { "aigraph index" }))
+}
+
+pub fn check_versions(stamp: &Stamp) -> Res<()> {
+    if stamp.schema_version != store::SCHEMA_VERSION || stamp.tool_version != store::TOOL_VERSION {
+        return Err(Fail::new(
+            "rebuild_required",
+            3,
+            format!(
+                "index built by aigraph {} (schema {}), this is {} (schema {})",
+                stamp.tool_version,
+                stamp.schema_version,
+                store::TOOL_VERSION,
+                store::SCHEMA_VERSION
+            ),
+        )
+        .with("index", stamp.to_json(false))
+        .with("fix", json!("aigraph index --full")));
+    }
+    Ok(())
+}
+
+pub fn check_org(stamp: &Stamp, opts: &Opts) -> Res<()> {
+    if let Some(org) = &opts.org {
+        if stamp.org_id.as_deref() != Some(org.as_str()) {
+            return Err(Fail::new(
+                "org_mismatch",
+                3,
+                format!("index belongs to org {:?}, opened with --org {org:?}", stamp.org_id),
+            )
+            .with("index_org", json!(stamp.org_id))
+            .with("org", json!(org)));
+        }
+    }
+    Ok(())
+}
+
+/// Build a new index from scratch at `path`.
+pub fn create(repo: &Repo, path: &std::path::Path, opts: &Opts) -> Res<(Store, Report)> {
+    let mut st = Store::create(path)?;
+    if let Some(org) = &opts.org {
+        store::set_meta(&st.conn, "org_id", org)?;
+    }
+    let rep = index::update(repo, &mut st, Listing::Discover, true, opts.extractors)?;
+    Ok((st, rep))
+}
+
+/// The gate: an open, fresh store, or the contract's error.
+pub fn ready(opts: &Opts) -> Res<Ready> {
+    let repo = open_repo(opts)?;
+    let path = db_path(&repo, opts);
+    if !path.exists() {
+        if opts.no_update {
+            return Err(stale(None, &repo, None, "no index yet"));
+        }
+        let (store, rep) = create(&repo, &path, opts)?;
+        let stamp = store.stamp()?;
+        return Ok(Ready { repo, store, stamp, fresh: true, updated: Some(rep) });
+    }
+    let mut store = Store::open(&path)?;
+    let stamp = store.stamp()?;
+    check_versions(&stamp)?;
+    check_org(&stamp, opts)?;
+    let d = drift(&repo, &store, &stamp)?;
+    if d.is_fresh() {
+        if !store.read_only && (d.touched > 0 || d.dirs_moved) {
+            // Stat cache refresh only: content is identical, the stamp stays.
+            let listing = d.listing.map(Listing::Given).unwrap_or(Listing::Stored);
+            index::update(&repo, &mut store, listing, false, opts.extractors)?;
+        }
+        let stamp = store.stamp()?;
+        return Ok(Ready { repo, store, stamp, fresh: true, updated: None });
+    }
+    if opts.no_update || store.read_only {
+        let why = if store.read_only { "index is stale and read-only" } else { "index is stale (--no-update)" };
+        return Err(stale(Some(&stamp), &repo, Some(&d), why));
+    }
+    let listing = d.listing.map(Listing::Given).unwrap_or(Listing::Stored);
+    let rep = index::update(&repo, &mut store, listing, false, opts.extractors)?;
+    let stamp = store.stamp()?;
+    Ok(Ready { repo, store, stamp, fresh: true, updated: Some(rep) })
+}
+
+/// For `status`: open and measure drift without updating.
+pub fn inspect(opts: &Opts) -> Res<(Repo, Store, Stamp, Drift)> {
+    let repo = open_repo(opts)?;
+    let path = db_path(&repo, opts);
+    if !path.exists() {
+        return Err(stale(None, &repo, None, "no index yet"));
+    }
+    let store = Store::open(&path)?;
+    let stamp = store.stamp()?;
+    check_versions(&stamp)?;
+    check_org(&stamp, opts)?;
+    let d = drift(&repo, &store, &stamp)?;
+    Ok((repo, store, stamp, d))
+}

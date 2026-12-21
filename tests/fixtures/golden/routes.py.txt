@@ -1,0 +1,27 @@
+sym Variable PREFIX 3-3 parent=- exported sig="PREFIX = \"/api/v1/smm\""
+sym Variable router 4-4 parent=- exported sig="router = APIRouter(prefix=PREFIX, tags=[\"smm\"])"
+sym Variable admin 5-5 parent=- exported sig="admin = APIRouter()"
+sym Function overview 8-10 parent=- exported decorators=["router.get(\"/overview\", response_model=OverviewOut)"] sig="async def overview(db=Depends(get_db)):"
+sym Function publish 13-18 parent=- exported decorators=["router.post( \"/posts/{post_id}/publish\", dependencies=[Depends(require_admin)], )"] sig="def publish(post_id: str):"
+sym Function health 21-23 parent=- exported decorators=["admin.api_route(\"/health\", methods=[\"GET\", \"HEAD\"])"] sig="def health():"
+sym Function root 26-28 parent=- exported decorators=["router.get(\"\")"] sig="def root():"
+sym Function not_a_route 31-33 parent=- exported decorators=["cache.get(\"key\")"] sig="def not_a_route():"
+sym Function _ping 36-37 parent=- sig="def _ping():"
+import local=APIRouter module=fastapi imported=APIRouter level=0 line=1
+ref Instantiate APIRouter recv=- from=router line=4
+ref Reference PREFIX recv=- from=router line=4
+ref Instantiate APIRouter recv=- from=admin line=5
+ref Reference OverviewOut recv=- from=overview line=8
+ref Reference get_db recv=- from=overview line=9
+ref Reference require_admin recv=- from=publish line=15
+ref Reference _ping recv=- from=- line=40
+route Serve GET /overview router=router prefix=/api/v1/smm from=overview line=8
+route Serve POST /posts/{post_id}/publish router=router prefix=/api/v1/smm from=publish line=13
+route Serve GET /health router=admin prefix=- from=health line=21
+route Serve HEAD /health router=admin prefix=- from=health line=21
+route Serve GET  router=router prefix=/api/v1/smm from=root line=26
+route Serve GET /ping router=router prefix=/api/v1/smm from=_ping line=40
+router router into=- prefix=/api/v1/smm line=4
+router admin into=- prefix=- line=5
+router router into=app prefix=- line=41
+router smm_admin.router into=app prefix=/admin line=42

@@ -1,0 +1,14 @@
+sym Function lazy 11-13 parent=- exported sig="def lazy():"
+import local=os module=os imported=- level=0 line=1
+import local=smm_svc module=src.services.smm imported=- level=0 line=2
+import local=a.b.c module=a.b.c imported=- level=0 line=3
+import local=svc module=src.services imported=agent_tasks level=0 line=4
+import local=router module=api.v1 imported=router level=2 line=5
+import local=helpers module= imported=helpers level=1 line=6
+import local=Task module=models imported=Task level=1 line=7
+import local=Person module=models imported=User level=1 line=7
+import local=* module=src.constants imported=* level=0 line=8
+import local=requester_for module=src.services.agent_a2a imported=requester_for level=0 line=12
+import local=json module=orjson imported=- level=0 line=17
+import local=json module=json imported=- level=0 line=19
+ref Call requester_for recv=- from=lazy line=13

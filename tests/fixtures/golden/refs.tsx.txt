@@ -1,0 +1,18 @@
+sym Function onError 4-4 parent=- sig="function onError(e: Error) {}"
+sym Component Panel 6-19 parent=- exported sig="export function Panel({ rows, onPick }: PanelProps) {"
+import local=api module=@/lib/api imported=api level=0 line=1
+import local=Icons module=./icons imported=* level=0 line=2
+ref Reference PanelProps recv=- from=Panel line=6
+ref Call useState recv=- from=Panel line=7
+ref Call useQuery recv=- from=Panel line=8
+ref Reference fetchRows recv=- from=Panel line=8
+ref Call useMutation recv=- from=Panel line=9
+ref Reference Piece recv=- from=Panel line=9
+ref Call save recv=repo from=Panel line=9
+ref Reference onError recv=- from=Panel line=9
+ref Instantiate ApiClient recv=- from=Panel line=12
+ref Reference config recv=- from=Panel line=12
+ref Render Card recv=- from=Panel line=14
+ref Reference handleHover recv=- from=Panel line=14
+ref Render Row recv=Icons from=Panel line=15
+ref Render Body recv=- from=Panel line=16

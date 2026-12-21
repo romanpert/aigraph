@@ -1,0 +1,23 @@
+sym Class Repo 9-14 parent=- exported sig="class Repo:"
+sym Method Repo.save 10-14 parent=Repo exported sig="def save(self, item: Piece) -> Result:"
+sym Function handler 17-23 parent=- exported sig="async def handler(db: AsyncSession = Depends(get_db), limit: int = 10):"
+import local=logging module=logging imported=- level=0 line=1
+import local=get_db module=src.db imported=get_db level=0 line=3
+import local=svc module=src.services imported=smm_overview level=0 line=4
+ref Reference Piece recv=- from=Repo.save line=10
+ref Reference Result recv=- from=Repo.save line=10
+ref Call save recv=self.repo from=Repo.save line=11
+ref Call all recv=self.db.execute().mappings() from=Repo.save line=12
+ref Call mappings recv=self.db.execute() from=Repo.save line=12
+ref Call execute recv=self.db from=Repo.save line=12
+ref Reference q recv=- from=Repo.save line=12
+ref Instantiate Result recv=- from=Repo.save line=14
+ref Reference AsyncSession recv=- from=handler line=17
+ref Reference get_db recv=- from=handler line=17
+ref Call load_pieces recv=svc from=handler line=18
+ref Call shape recv=- from=handler line=19
+ref Reference by_date recv=- from=handler line=20
+ref Reference on_done recv=- from=handler line=21
+ref Call register recv=- from=handler line=23
+ref Reference on_done recv=- from=handler line=23
+ref Reference cleanup recv=mod from=handler line=23
