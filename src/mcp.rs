@@ -28,7 +28,7 @@ pub fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "text": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
-                "kind": {"type": "string", "enum": ["module","class","interface","type_alias","enum","function","method","variable","component"]},
+                "kind": {"type": "string", "enum": ["module","class","interface","type_alias","enum","function","method","variable","component","macro"]},
                 "path_prefix": {"type": "string"}
             }, "required": ["text"], "additionalProperties": false}
         },

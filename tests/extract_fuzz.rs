@@ -20,6 +20,9 @@ const INPUTS: &[(&str, &[&str])] = &[
     ("web/refs.tsx", &["a/x.tsx", "a/x.js"]),
     ("web/calls.ts", &["a/x.ts", "a/x.tsx", "a/x.js"]),
     ("web/route.ts", &["app/x/route.ts", "app/x/route.js"]),
+    ("rust/symbols.rs", &["a/x.rs"]),
+    ("rust/imports.rs", &["a/x.rs"]),
+    ("rust/refs.rs", &["a/x.rs"]),
 ];
 
 /// Runs the cases on all cores, returns how many ran; fails listing the inputs that panicked.
@@ -64,6 +67,10 @@ fn unterminated_string_ending_in_a_multibyte_char() {
             for head in ["X = ", "@r.get(", "__all__ = [", "def f():\n    ", "r = APIRouter(prefix=f", "f(b"] {
                 cases.push(("a/x.py".into(), format!("{head}{q}{tail}").into_bytes()));
                 cases.push(("a/x.py".into(), format!("{head}{q}{q}{q}{tail}").into_bytes()));
+            }
+            for head in ["#[path = ", "/// ", "fn f() { g(", "m!(a(", "use a::", "impl A for "] {
+                cases.push(("a/x.rs".into(), format!("{head}{q}{tail}").into_bytes()));
+                cases.push(("a/x.rs".into(), format!("{head}r#{q}{tail}\nmod x;").into_bytes()));
             }
         }
     }
@@ -186,6 +193,9 @@ fn nested(levels: usize) {
     for p in ["a/x.tsx", "a/x.js"] {
         cases.push((p, format!("const J = () => {};\n", nest("<A>", "x", "</A>"))));
     }
+    cases.push(("a/x.rs", format!("fn y() {{ {parens} }}")));
+    cases.push(("a/x.rs", format!("fn y() {{ m!{parens} }}")));
+    cases.push(("a/x.rs", format!("fn y() {{ {} }}", nest("f(", "a", ")"))));
     cases.par_iter().for_each(|(p, src)| {
         let f = facts(p, src.as_bytes());
         assert!(f.errors.iter().any(|(_, m)| m.contains("nesting deeper")), "{p} {}: {:?}", &src[..12], f.errors);

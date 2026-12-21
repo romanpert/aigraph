@@ -623,17 +623,16 @@ impl<'a> Walker<'a> {
         self.facts.refs.push(RefFact { from, kind, name, receiver, line });
     }
 
-    pub fn call(&mut self, n: Node<'a>, sc: &Scope, from: Option<usize>, depth: u32) {
-        let f = &self.tb.f;
-        let func = self.fld(n, f.function);
-        let args = self.fld(n, f.arguments);
+    /// What the call itself says; `true` = a router include, nothing in it to visit. (Apart
+    /// from `call`, which recurses, so that its frame stays small.)
+    fn call_facts(&mut self, n: Node<'a>, func: Option<Node<'a>>, args: Option<Node<'a>>, from: Option<usize>) -> bool {
         if let Some((name, recv)) = func.and_then(|x| self.name_recv(x)) {
             if recv.as_deref() == Some("__all__") {
                 self.all_unknown = true; // `__all__.extend(other.__all__)`
             }
             if name == "include_router" && recv.is_some() {
                 self.include_router(n, args, recv);
-                return;
+                return true;
             }
             self.ws_client(n, &name, recv.as_deref(), args, from);
             let routed = match name.as_str() {
@@ -652,6 +651,16 @@ impl<'a> Walker<'a> {
         }
         if let Some(a) = args {
             self.call_args(a, from);
+        }
+        false
+    }
+
+    pub fn call(&mut self, n: Node<'a>, sc: &Scope, from: Option<usize>, depth: u32) {
+        let f = &self.tb.f;
+        let func = self.fld(n, f.function);
+        let args = self.fld(n, f.arguments);
+        if self.call_facts(n, func, args, from) {
+            return;
         }
         let s;
         let sc2 = if from == sc.sym {

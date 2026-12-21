@@ -28,8 +28,20 @@ pub struct Sym {
     pub parent_id: Option<i64>,
 }
 
-pub const SYM_SELECT: &str = "SELECT s.id, s.kind, s.name, s.qualname, f.path, s.file_id, s.start_line, s.end_line,
-    s.signature, f.is_test, s.parent_id FROM symbols s JOIN files f ON f.id = s.file_id";
+/// Is symbol `s` of file `f` a test? The whole file is one, or (Rust) it is inside `mod tests`.
+macro_rules! is_test_sql {
+    () => {
+        "(f.is_test OR (f.lang = 'rust' AND (instr('.' || s.qualname || '.', '.tests.') > 0
+          OR instr('.' || s.qualname || '.', '.test.') > 0)))"
+    };
+}
+pub(crate) use is_test_sql;
+
+pub const SYM_SELECT: &str = concat!(
+    "SELECT s.id, s.kind, s.name, s.qualname, f.path, s.file_id, s.start_line, s.end_line, s.signature, ",
+    is_test_sql!(),
+    ", s.parent_id FROM symbols s JOIN files f ON f.id = s.file_id"
+);
 
 pub fn sym_from_row(r: &Row) -> rusqlite::Result<Sym> {
     Ok(Sym {

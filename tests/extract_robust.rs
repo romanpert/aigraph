@@ -6,7 +6,7 @@ use aigraph::extract::{common::MAX_ERRORS, dump, for_lang};
 use aigraph::model::Lang;
 use support::{facts, out, read};
 
-const EXTS: [&str; 4] = ["py", "ts", "tsx", "js"];
+const EXTS: [&str; 5] = ["py", "ts", "tsx", "js", "rs"];
 
 #[test]
 fn test_detection() {
@@ -52,11 +52,13 @@ fn invalid_utf8_and_guillemets() {
     assert_eq!(f.refs.len(), 1);
     let f = facts("x.ts", b"/** \xff \xc2\xabx\xc2\xbb */\nexport const f = () => g(\"\xfe\");\n");
     assert_eq!((f.symbols.len(), f.refs.len()), (1, 1));
+    let f = facts("x.rs", b"/// \xc2\xabhola\xc2\xbb \xff\nfn f() { g(\"\xfe\"); \xff\xfe(); }\n");
+    assert_eq!((f.symbols.len(), f.symbols[0].doc.as_deref().unwrap().starts_with("«hola»")), (1, true));
 }
 
 #[test]
 fn bom_and_crlf_do_not_change_facts() {
-    for (path, fx) in [("a/x.py", "python/routes.py"), ("a/x.tsx", "web/symbols.tsx"), ("a/x.ts", "web/calls.ts")] {
+    for (path, fx) in [("a/x.py", "python/routes.py"), ("a/x.tsx", "web/symbols.tsx"), ("a/x.ts", "web/calls.ts"), ("a/x.rs", "rust/symbols.rs"), ("a/x.rs", "rust/refs.rs")] {
         let src = read(fx);
         let good = out(path, &src);
         assert!(good.lines().count() > 10, "{fx} must produce facts");
@@ -69,11 +71,13 @@ fn bom_and_crlf_do_not_change_facts() {
 fn broken_code_reports_capped_errors_and_keeps_going() {
     let mut py = "def good():\n    pass\n".to_string();
     let mut ts = "export function good() {}\n".to_string();
+    let mut rs = "fn good() {}\n".to_string();
     for i in 0..60 {
         py.push_str(&format!("x{i} = = )\nok{i} = 1\n"));
         ts.push_str(&format!("const x{i} = = );\nconst ok{i} = 1;\n"));
+        rs.push_str(&format!("const X{i} = = );\nconst OK{i}: u8 = 1;\n"));
     }
-    for (p, s) in [("x.py", &py), ("x.ts", &ts)] {
+    for (p, s) in [("x.py", &py), ("x.ts", &ts), ("x.rs", &rs)] {
         let f = facts(p, s.as_bytes());
         assert!(!f.errors.is_empty() && f.errors.len() <= MAX_ERRORS, "{p}: {}", f.errors.len());
         assert!(f.symbols.iter().any(|s| s.name == "good"), "{p}");
@@ -103,9 +107,30 @@ fn deep_nesting() {
         ("x.ts", format!("const y = {arrows};\n")),
         ("x.ts", types),
         ("x.tsx", jsx),
+        ("x.rs", format!("const Y: u8 = {sum};\n")),
+        ("x.rs", format!("fn y() {{ {calls} }}\n")),
+        ("x.rs", format!("fn y() {{ m!({calls}) }}\n")),
+        ("x.rs", format!("fn y() {{ {} }}\n", "{\n".repeat(2000) + &"}".repeat(2000))),
+        ("x.rs", format!("fn y() {{ {}1 }}\n", "|a|\n".repeat(2000))),
+        ("x.rs", format!("fn y() {{ if a {{}} {} }}\n", "else if b {}\n".repeat(2000))),
+        ("x.rs", format!("fn y(a: {}X{}) {{}}\n", "A<\n".repeat(2000), ">".repeat(2000))),
+        ("x.rs", format!("fn y() {{ let {}a{} = 1; }}\n", "(\n".repeat(2000), ",)".repeat(2000))),
+        ("x.rs", "mod a {\n".repeat(2000) + &"}".repeat(2000)),
+        ("x.rs", "fn a() {\n".repeat(2000) + &"}".repeat(2000)),
     ] {
         let f = facts(p, s.as_bytes());
         assert!(f.errors.iter().any(|(_, m)| m.contains("nesting deeper")), "{p} {:.20}: {:?}", s, f.errors);
+    }
+    // Long, not nested: cut without a word, for no real path or `use` is like this.
+    for s in [
+        format!("fn y() {{ {}f() }}\n", "a::\n".repeat(20_000)),
+        format!("fn y() {{ x{} }}\n", ".a()\n".repeat(200)),
+        format!("use {}b;\n", "a::\n".repeat(20_000)),
+        format!("use {}b{};\n", "a::{\n".repeat(5_000), "}".repeat(5_000)),
+        format!("impl {}A {{}}\n", "&\n".repeat(5_000)),
+        format!("fn y() {{ {} }}\n", "let a = 1;\n".repeat(20_000)),
+    ] {
+        assert!(facts("x.rs", s.as_bytes()).symbols.len() < 2, "{:.20}", s);
     }
     for e in EXTS {
         let p = format!("x.{e}");
@@ -132,7 +157,7 @@ fn minified_is_skipped_and_said_but_a_data_uri_is_not() {
 
 #[test]
 fn same_facts_from_many_threads() {
-    let set = [("a/x.py", "python/refs.py"), ("a/x.tsx", "web/refs.tsx"), ("a/x.ts", "web/calls.ts")];
+    let set = [("a/x.py", "python/refs.py"), ("a/x.tsx", "web/refs.tsx"), ("a/x.ts", "web/calls.ts"), ("a/x.rs", "rust/refs.rs")];
     let want: Vec<String> = set.iter().map(|(p, fx)| out(p, &read(fx))).collect();
     std::thread::scope(|s| {
         for _ in 0..8 {

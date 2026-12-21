@@ -1,0 +1,36 @@
+sym Module inline 22-33 parent=- sig="mod inline {"
+sym Module inline.again 29-32 parent=inline sig="mod again {"
+sym Function body 35-38 parent=- sig="fn body() {"
+import local=HashMap module=std::collections imported=HashMap level=0 line=1
+import local=model module=crate imported=model level=0 line=2
+import local=Lang module=crate::model imported=Lang level=0 line=2
+import local=Kind module=crate::model imported=SymbolKind level=0 line=2
+import local=Far module=crate::model::deep imported=Far level=0 line=2
+import local=N module=crate::model::deep imported=Near level=0 line=2
+import local=thing module=self::local imported=thing level=0 line=3
+import local=up module=super imported=up level=0 line=4
+import local=top module=super::super imported=top level=0 line=4
+import local=Repo module=crate::git imported=Repo level=0 line=5 reexport
+import local=field_ids module=field_ids imported=- level=0 line=6 reexport
+import local=* module=crate::prelude imported=* level=0 line=7
+import local=b module=crate::a imported=b level=0 line=8
+import local=c module=crate imported=c level=0 line=8
+import local=serde module=serde imported=- level=0 line=9
+import local=json module=serde_json imported=- level=0 line=10
+import local= module=crate::traits imported=Ext level=0 line=11
+import local=Item module=::rooted imported=Item level=0 line=12
+import local=fn module=type imported=fn level=0 line=13
+import local=alloc module=::alloc imported=- level=0 line=14
+import local=base module=::core imported=- level=0 line=15
+import local=plain module=self::plain imported=- level=0 line=17
+import local=shown module=self::shown imported=- level=0 line=18 reexport
+import local=odd module=self::../odd/place.rs imported=- level=0 line=20
+import local=up_two module=super imported=up_two level=0 line=24
+import local=X module=self::inline::own imported=X level=0 line=25
+import local=* module=crate::other imported=* level=0 line=27
+import local=below module=self::inline::below imported=- level=0 line=28
+import local=sibling module=self::inline imported=sibling level=0 line=30
+import local=lowest module=self::inline::again::lowest imported=- level=0 line=31
+import local=Late module=crate::late imported=Late level=0 line=36
+ref Reference Late recv=- from=body line=37
+ref Call new recv=Late. from=body line=37

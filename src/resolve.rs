@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc as Rc2, Mutex};
 
 pub mod partial;
+mod rust;
+mod rust_tree;
 use partial::{Iface, Part};
 
 /// FxHash: the resolver does millions of string-keyed lookups; SipHash is the cost there.
@@ -263,6 +265,7 @@ pub(crate) struct Ctx {
     bases_res: FxMap<usize, Vec<(usize, Conf)>>,
     /// Set when only some files are in memory (see `partial`).
     part: Option<Part>,
+    rust: rust::Rust,
 }
 
 fn parent_dir(p: &str) -> &str {
@@ -475,6 +478,7 @@ impl Ctx {
             imp_res: Vec::new(),
             bases_res: FxMap::default(),
             part: None,
+            rust: rust::Rust::default(),
         };
         {
             let mut st = conn.prepare("SELECT id, path, lang, exports, is_test FROM files ORDER BY id")?;
@@ -485,6 +489,7 @@ impl Ctx {
                     "python" => Lang::Python,
                     "typescript" => Lang::TypeScript,
                     "tsx" => Lang::Tsx,
+                    "rust" => Lang::Rust,
                     _ => Lang::JavaScript,
                 };
                 let i = c.files.len();
@@ -502,7 +507,9 @@ impl Ctx {
             }
         }
         c.build_py_modules();
-        c.load_ts(&Root::new(root));
+        let root = Root::new(root);
+        c.load_ts(&root);
+        c.load_rust(conn, &root)?;
         Ok(c)
     }
 
@@ -511,7 +518,10 @@ impl Ctx {
         c.read_symbols(conn, "", &[])?;
         c.read_imports(conn, "", &[])?;
         for i in 0..c.syms.len() {
-            if !c.syms[i].is_module && !c.is_object_key(i) {
+            let s = &c.syms[i];
+            if c.files[s.file].lang == Lang::Rust {
+                c.rust.add_symbol(&s.name, s.kind, &s.bases.join("\n"), s.id, s.file);
+            } else if !s.is_module && !c.is_object_key(i) {
                 // Two of a kind already mean "not unique": keep the list short.
                 let v = c.by_name.entry(c.syms[i].name.clone()).or_default();
                 if v.iter().filter(|&&s| c.syms[s].kind == c.syms[i].kind).count() < 2 {
@@ -610,6 +620,11 @@ impl Ctx {
             let Some(&file) = self.file_by_id.get(&fid) else { continue };
             im.file = file;
             let i = self.imps.len();
+            if self.files[file].lang == Lang::Rust {
+                self.rust.add_import(file, i, &im);
+                self.imps.push(im);
+                continue;
+            }
             // `from m import *` / `export * from` spread names; `import * as ns` binds ns.
             if im.imported.as_deref() == Some("*") && matches!(im.local.as_str(), "" | "*") {
                 self.stars.entry(file).or_default().push(i);
@@ -763,6 +778,9 @@ impl Ctx {
     /// Rule 1: module string -> file.
     fn resolve_module(&self, from: usize, module: &str, level: u32) -> Option<usize> {
         let f = &self.files[from];
+        if f.lang == Lang::Rust {
+            return None; // `rust::rust_import`
+        }
         if f.lang == Lang::Python {
             if level > 0 {
                 let mut dir = parent_dir(&f.path).to_string();
@@ -1065,6 +1083,9 @@ impl Ctx {
 
     fn compute_import(&self, i: usize) -> ImpRes {
         let im = &self.imps[i];
+        if self.files[im.file].lang == Lang::Rust {
+            return self.rust_import(i);
+        }
         let target = self.targets[i];
         let py = self.files[im.file].lang == Lang::Python;
         let res = |file, sym, conf| ImpRes { file, sym, conf };
@@ -1100,7 +1121,7 @@ impl Ctx {
         if let Some(s) = own(cls) {
             return Some(s);
         }
-        if !self.has_bases(cls) || (self.part.is_none() && !self.by_name.contains_key(name)) {
+        if !self.has_bases(cls) || (self.part.is_none() && !self.by_name.contains_key(name) && !self.rust.has_name(name)) {
             return None;
         }
         // Keys past the files are free: files + files (star seeds) + symbols.
@@ -1264,6 +1285,9 @@ impl Ctx {
 
     /// Rule 2 for one ref.
     fn resolve_ref(&self, file: usize, from: Option<usize>, name: &str, receiver: Option<&str>, kind: &str) -> Option<(usize, Conf)> {
+        if self.files[file].lang == Lang::Rust {
+            return self.rust_ref(file, from, name, receiver, kind);
+        }
         if kind == "member" {
             // `Color.RED` reads `Color`, but only an enum is read that way.
             let hit = self.resolve_as(file, from, name, receiver, &[SymbolKind::Class, SymbolKind::Enum])?;
@@ -1701,6 +1725,7 @@ pub fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<Stats> {
     // --- refs: only those whose resolution may have changed.
     if !change.full {
         dirty.extend(c.see_through(barrels).into_iter().map(|f| c.files[f].id));
+        dirty.extend(c.rust_files());
     }
     let refs = load_refs(tx, change, &names, &dirty)?;
     st.refs_considered = refs.len() as u64;
@@ -1712,6 +1737,7 @@ pub fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<Stats> {
     crate::store::set_meta(tx, "http_truncated", &st.http_truncated.to_string())?;
     crate::store::set_meta(tx, "lookups_truncated", &st.lookups_truncated.to_string())?;
     crate::store::set_meta(tx, "ts_config", &c.ts_print())?;
+    crate::store::set_meta(tx, "rust_tree", &c.rust_print())?;
     Ok(st)
 }
 

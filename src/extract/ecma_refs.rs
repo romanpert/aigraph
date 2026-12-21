@@ -48,22 +48,31 @@ impl<'a> Walker<'a> {
         }
     }
 
-    pub(super) fn call(&mut self, n: Node<'a>, sc: &Scope, depth: u32) {
-        let f = n.child_by_field_id(self.tb.f.function);
-        let args = n.child_by_field_id(self.tb.f.arguments);
+    /// What the call itself says; `true` = an import, nothing in it to visit. (Apart from
+    /// `call`, which recurses, so that its frame stays small.)
+    fn call_facts(&mut self, n: Node<'a>, f: Option<Node<'a>>, args: Option<Node<'a>>, from: Option<usize>) -> bool {
         if let Some(m) = self.import_call_module(n) {
             // Unbound dynamic import / require: `dynamic(() => import("./X"))`.
             self.push_import(String::new(), m, None, line(n), false);
-            return;
+            return true;
         }
         if let Some((name, recv)) = f.and_then(|f| self.name_recv(f)) {
-            let routed = self.http_call(n, &name, recv.as_deref(), args, sc.sym);
+            let routed = self.http_call(n, &name, recv.as_deref(), args, from);
             if !routed && self.keep_call(&name, recv.as_deref()) {
-                self.push_ref(sc.sym, RefKind::Call, name, recv, line(n));
+                self.push_ref(from, RefKind::Call, name, recv, line(n));
             }
         }
         if let Some(a) = args {
-            self.call_args(a, sc.sym);
+            self.call_args(a, from);
+        }
+        false
+    }
+
+    pub(super) fn call(&mut self, n: Node<'a>, sc: &Scope, depth: u32) {
+        let f = n.child_by_field_id(self.tb.f.function);
+        let args = n.child_by_field_id(self.tb.f.arguments);
+        if self.call_facts(n, f, args, sc.sym) {
+            return;
         }
         if let Some(f) = f {
             if f.kind() != "identifier" {

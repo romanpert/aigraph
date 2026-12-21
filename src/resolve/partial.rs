@@ -40,6 +40,7 @@ struct Sym {
 #[derive(Debug, Clone, Default)]
 pub struct Iface {
     exports: Option<String>,
+    rust: bool,
     syms: BTreeSet<Sym>,
     /// `(local, "module, imported, level, reexport")`, in file order.
     imports: Vec<(String, String)>,
@@ -51,10 +52,10 @@ pub struct Iface {
 
 impl Iface {
     pub fn read(tx: &Transaction, file_id: i64) -> Result<Iface> {
-        let (exports, is_test) = tx
-            .prepare_cached("SELECT exports, is_test FROM files WHERE id=?1")?
-            .query_row([file_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let mut f = Iface { exports, is_test, ..Default::default() };
+        let (exports, is_test, rust) = tx
+            .prepare_cached("SELECT exports, is_test, lang = 'rust' FROM files WHERE id=?1")?
+            .query_row([file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut f = Iface { exports, is_test, rust, ..Default::default() };
         let mut st = tx.prepare_cached("SELECT id, kind, name, parent_id, bases, exported FROM symbols WHERE file_id=?1")?;
         let rows = st.query_map([file_id], |r| {
             Ok(Sym { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, parent: r.get(3)?, bases: r.get(4)?, exported: r.get(5)?, local: false })
@@ -250,11 +251,15 @@ impl Part {
         f(&mut self.want.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
+    pub(super) fn want_name(&self, name: &str) {
+        self.note(|w| {
+            w.names.insert(name.to_string());
+        });
+    }
+
     pub(super) fn unique(&self, c: &Ctx, name: &str, kinds: &[SymbolKind]) -> Option<usize> {
         let Some(all) = self.named.get(name) else {
-            self.note(|w| {
-                w.names.insert(name.to_string());
-            });
+            self.want_name(name);
             return None;
         };
         let mut hits = all.iter().filter(|s| kinds.contains(&s.0));
@@ -350,13 +355,18 @@ impl Ctx {
         let mut all: Vec<(SymbolKind, i64, usize)> = Vec::new();
         {
             let mut st = tx.prepare_cached(
-                "SELECT id, file_id, kind, parent_id, (SELECT kind FROM symbols p WHERE p.id = symbols.parent_id) FROM symbols WHERE name = ?1",
+                "SELECT id, file_id, kind, parent_id, bases, (SELECT kind FROM symbols p WHERE p.id = symbols.parent_id)
+                 FROM symbols WHERE name = ?1 ORDER BY id",
             )?;
             let mut rows = st.query([&name])?;
             while let Some(r) = rows.next()? {
                 let kind = kind_from_str(&r.get::<_, String>(2)?).unwrap_or(SymbolKind::Variable);
                 let is_module = kind == SymbolKind::Module && r.get::<_, Option<i64>>(3)?.is_none();
-                let object_key = kind == SymbolKind::Method && r.get::<_, Option<String>>(4)?.as_deref() == Some("variable");
+                if let Some(&file) = self.file_by_id.get(&r.get(1)?).filter(|&&f| self.files[f].lang == Lang::Rust) {
+                    self.rust.add_symbol(&name, kind, r.get_ref(4)?.as_str()?, r.get(0)?, file);
+                    continue;
+                }
+                let object_key = kind == SymbolKind::Method && r.get::<_, Option<String>>(5)?.as_deref() == Some("variable");
                 if is_module || object_key || all.iter().filter(|s| s.0 == kind).count() == 2 {
                     continue;
                 }
@@ -365,6 +375,7 @@ impl Ctx {
                 }
             }
         }
+        self.rust.seen_name(&name);
         self.part().named.insert(name, all);
         Ok(())
     }
@@ -480,6 +491,9 @@ pub(super) fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<std:
     if crate::store::get_meta(tx, "ts_config")?.as_deref() != Some(&c.ts_print()) {
         return Ok(Err("a tsconfig or package.json changed")); // any module may mean another file
     }
+    if crate::store::get_meta(tx, "rust_tree")?.unwrap_or_default() != c.rust_print() {
+        return Ok(Err("a Rust module or a Cargo.toml changed"));
+    }
     let own: FxSet<i64> = edited.iter().map(|e| e.0).collect();
     c.part().edited = own.iter().filter_map(|f| c.file_by_id.get(f).copied()).collect();
     let gone: FxSet<i64> = own.iter().filter(|f| !c.file_by_id.contains_key(f)).copied().collect();
@@ -524,11 +538,16 @@ pub(super) fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<std:
         rows.collect::<rusqlite::Result<_>>()?
     };
 
+    let rust_paths = RustPaths::read(tx, edited)?;
+
     // Grow `names` until nothing new can change.
     let (imports, bases): (Vec<usize>, Bases) = loop {
         loop {
             let before = names.len();
             fill(tx, "part_names", &names)?;
+            let Some((locals, again)) = rust_paths.through(tx, &names)? else { return Ok(Err("a star import means another module")) };
+            names.extend(locals);
+            c.part().imports.extend(again);
             let mut st = tx.prepare_cached("SELECT DISTINCT local FROM imports WHERE imported IN (SELECT v FROM part_names)")?;
             for l in st.query_map([], |r| r.get::<_, String>(0))? {
                 names.insert(l?);
@@ -546,6 +565,7 @@ pub(super) fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<std:
             }
         }
         c.part().names = names.clone();
+        fill(tx, "part_imports", &c.part().imports)?;
         c.bases_res = FxMap::default();
         let touched = ids(
             tx,
@@ -617,6 +637,14 @@ pub(super) fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<std:
         heirs.extend(old_bases.keys().filter(|k| rewritten.contains(k)));
         let before = names.len();
         names.extend(member_names(tx, heirs, &more)?);
+        if rust_paths.any() {
+            // What an `impl` holds, when its type may be another now.
+            let held = with_bases.iter().filter(|k| rust::owner_text(&k.2).is_some_and(|o| mentions(&names, o)));
+            for (id, file, _) in held.collect::<Vec<_>>() {
+                names.insert(tx.prepare_cached("SELECT name FROM symbols WHERE id = ?1")?.query_row([id], |r| r.get(0))?);
+                dirty.insert(*file);
+            }
+        }
         trace("bases");
         if names.len() == before {
             break (imports, bases);
@@ -727,14 +755,19 @@ pub(super) fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<std:
     Ok(Ok(st))
 }
 
+/// A symbol of some name.
+type Known = (i64, SymbolKind, rust::Class);
+
 /// Which refs outside the edited files can see a changed name. Most refs to a common name
 /// (`x.get()`) cannot: nothing in their file leads to a definition in the repo, and the name
 /// was not unique before or after.
 struct Sight {
-    old: FxMap<String, Vec<(i64, SymbolKind)>>,
+    old: FxMap<String, Vec<Known>>,
     new: FxSet<i64>,
     /// Names of symbols that stay, but can be seen from more or fewer places.
     moved: FxSet<String>,
+    /// Files in Rust.
+    rust: FxSet<i64>,
     /// Files with star imports, and with classes that inherit.
     stars: FxSet<i64>,
     heirs: FxSet<i64>,
@@ -743,7 +776,15 @@ struct Sight {
 
 impl Sight {
     fn new(tx: &Transaction, edited: &[(i64, Iface, Iface)], heirs: FxSet<i64>) -> Result<Sight> {
-        let mut s = Sight { old: FxMap::default(), new: FxSet::default(), moved: FxSet::default(), stars: FxSet::default(), heirs, roots: FxMap::default() };
+        let mut s = Sight {
+            old: FxMap::default(),
+            new: FxSet::default(),
+            moved: FxSet::default(),
+            rust: FxSet::default(),
+            stars: FxSet::default(),
+            heirs,
+            roots: FxMap::default(),
+        };
         for (_, old, new) in edited {
             let vars: FxSet<i64> = old.syms.iter().filter(|y| y.kind == "variable").map(|y| y.id).collect();
             for y in &old.syms {
@@ -751,7 +792,8 @@ impl Sight {
                 // Keys of object literals are not found by name (see `Ctx::is_object_key`).
                 let key = kind == SymbolKind::Method && y.parent.is_some_and(|p| vars.contains(&p));
                 if kind != SymbolKind::Module && !key {
-                    s.old.entry(y.name.clone()).or_default().push((y.id, kind));
+                    let class = if old.rust { rust::Class::of(kind, &y.bases) } else { rust::Class::Foreign };
+                    s.old.entry(y.name.clone()).or_default().push((y.id, kind, class));
                 }
             }
             s.new.extend(new.syms.iter().map(|y| y.id));
@@ -763,6 +805,10 @@ impl Sight {
         for f in st.query_map([], |r| r.get(0))? {
             s.stars.insert(f?);
         }
+        let mut st = tx.prepare_cached("SELECT id FROM files WHERE lang = 'rust'")?;
+        for f in st.query_map([], |r| r.get(0))? {
+            s.rust.insert(f?);
+        }
         Ok(s)
     }
 
@@ -772,22 +818,26 @@ impl Sight {
             return Ok(true);
         }
         let mut st = tx.prepare_cached(
-            "SELECT id, kind FROM symbols WHERE name = ?1
+            "SELECT id, kind, file_id, bases FROM symbols WHERE name = ?1
                AND NOT (kind = 'method' AND (SELECT kind FROM symbols p WHERE p.id = symbols.parent_id) = 'variable')",
         )?;
-        let rows = st.query_map([name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        let mut now = Vec::new();
-        for row in rows {
-            let (id, kind) = row?;
-            now.push((id, kind_from_str(&kind).unwrap_or(SymbolKind::Variable)));
+        let mut rows = st.query([name])?;
+        let mut now: Vec<Known> = Vec::new();
+        while let Some(r) = rows.next()? {
+            let kind = kind_from_str(r.get_ref(1)?.as_str()?).unwrap_or(SymbolKind::Variable);
+            let rust = self.rust.contains(&r.get(2)?);
+            let class = if rust { rust::Class::of(kind, r.get_ref(3)?.as_str()?) } else { rust::Class::Foreign };
+            now.push((r.get(0)?, kind, class));
         }
         let kept = now.iter().filter(|s| !self.new.contains(&s.0));
-        let was: Vec<(i64, SymbolKind)> = kept.chain(self.old.get(name).into_iter().flatten()).copied().collect();
-        let only = |all: &[(i64, SymbolKind)], kinds: &[SymbolKind]| {
-            let mut hits = all.iter().filter(|s| kinds.contains(&s.1)).map(|s| s.0);
+        let was: Vec<Known> = kept.chain(self.old.get(name).into_iter().flatten()).copied().collect();
+        let only = |all: &[Known], is: &dyn Fn(&Known) -> bool| {
+            let mut hits = all.iter().filter(|s| is(s)).map(|s| s.0);
             hits.next().filter(|_| hits.next().is_none())
         };
-        Ok(FALLBACK.iter().any(|k| only(&was, k) != only(&now, k)))
+        let differ = |is: &dyn Fn(&Known) -> bool| only(&was, is) != only(&now, is);
+        Ok(FALLBACK.iter().any(|kinds| differ(&|s| s.2 == rust::Class::Foreign && kinds.contains(&s.1)))
+            || rust::Class::LISTS.iter().any(|list| differ(&|s| list.contains(&s.2))))
     }
 
     /// Does the file define `name`, or import it from inside the repo?
@@ -807,6 +857,9 @@ impl Sight {
 
     fn sees(&mut self, tx: &Transaction, file: i64, receiver: Option<&str>) -> Result<bool> {
         let Some(rcv) = receiver.filter(|r| !r.is_empty()) else { return Ok(self.stars.contains(&file)) };
+        if self.rust.contains(&file) {
+            return Ok(rcv != "?"); // a path or `self` may lead to it; a value of unknown type, only by its name
+        }
         if !rcv.split('.').all(is_ident) {
             return Ok(false);
         }
@@ -844,7 +897,9 @@ impl Sight {
         }
         // `a.K.f()` for `K`: only past the first part, which is the file's own business.
         let mut st = tx.prepare_cached("SELECT id, file_id FROM refs WHERE instr(receiver, '.') > 0 AND receiver = ?1")?;
-        for rcv in dotted_receivers(tx, |r| r.split('.').skip(1).any(|s| names.contains(s)))? {
+        // (A Rust path ends with a dot, and its first part may be another type now.)
+        let past = |r: &str| r.split('.').skip(usize::from(!r.ends_with('.'))).any(|s| names.contains(s));
+        for rcv in dotted_receivers(tx, past)? {
             let mut rows = st.query([&rcv])?;
             while let Some(r) = rows.next()? {
                 if self.sees(tx, r.get(1)?, Some(&rcv))? {
@@ -853,6 +908,44 @@ impl Sight {
             }
         }
         Ok((out.len() <= MAX_REFS).then_some(out))
+    }
+}
+
+/// The paths of Rust imports, when an edit touches Rust: `use a::b::c` means something else
+/// when `a` or `b` do.
+struct RustPaths(Vec<String>);
+
+impl RustPaths {
+    fn read(tx: &Transaction, edited: &[(i64, Iface, Iface)]) -> Result<RustPaths> {
+        if !edited.iter().any(|e| e.1.rust || e.2.rust) {
+            return Ok(RustPaths(Vec::new()));
+        }
+        let mut st = tx.prepare_cached("SELECT DISTINCT module FROM imports WHERE file_id IN (SELECT id FROM files WHERE lang = 'rust')")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(RustPaths(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
+    fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// What the imports through `names` bind, and their ids. `None`: one is a glob.
+    fn through(&self, tx: &Transaction, names: &FxSet<String>) -> Result<Option<(Vec<String>, Vec<i64>)>> {
+        let (mut locals, mut again) = (Vec::new(), Vec::new());
+        let mut st = tx.prepare_cached(
+            "SELECT i.id, i.local FROM imports i JOIN files f ON f.id = i.file_id WHERE i.module = ?1 AND f.lang = 'rust'",
+        )?;
+        for path in self.0.iter().filter(|p| rust::path_mentions(names, p)) {
+            for row in st.query_map([path], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+                let (id, local) = row?;
+                if local == "*" {
+                    return Ok(None);
+                }
+                again.push(id);
+                locals.push(local);
+            }
+        }
+        Ok(Some((locals, again)))
     }
 }
 

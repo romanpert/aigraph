@@ -459,7 +459,7 @@ pub fn run(store: &Store, repo: &Repo, a: &Args) -> Res<Value> {
                 for (i, lines) in map_spans(&idx, &hunks.iter().map(new_side).collect::<Vec<_>>()) {
                     let (kind, qual) =
                         facts.symbols.get(i).map(|s| (kind_str(s.kind), s.qualname.as_str())).unwrap_or(("module", "<module>"));
-                    let hit = indexed.iter().find(|s| s.kind == kind && (s.qualname == qual || kind == "module"));
+                    let hit = indexed.iter().find(|s| s.kind == kind && s.qualname == qual);
                     match (hit, facts.symbols.get(i)) {
                         (Some(s), _) => changed.push(changed_json(conn, s, lines)?),
                         // Staged but no longer in the working tree: there is no graph to
