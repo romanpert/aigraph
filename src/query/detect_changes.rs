@@ -131,21 +131,22 @@ enum New {
 /// differs may be stored through a filter.
 fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<String, Entry>) -> Res<Vec<Change>> {
     let conn = &store.conn;
-    let differs = |path: &str, git: &Option<String>, lf: &Option<String>| match base.get(path) {
+    let differs = |path: &str, ids: [&Option<String>; 3]| match base.get(path) {
         None => true,
-        Some(e) => git.as_ref() != Some(&e.sha) && lf.as_ref() != Some(&e.sha),
+        Some(e) => ids.iter().all(|id| id.as_ref() != Some(&e.sha)),
     };
+    let proven = |id: Option<String>| id.filter(|_| store.proven);
     let base_sha = |p: &str| base.get(p).map(|e| e.sha.clone());
     let mut out = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
     {
-        let mut st = conn.prepare_cached("SELECT path, id, git_sha, git_sha_lf FROM files")?;
+        let mut st = conn.prepare_cached("SELECT path, id, git_sha, git_sha_lf, git_proven FROM files")?;
         let rows = st.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get(2)?, r.get(3)?, proven(r.get(4)?)))
         })?;
         for row in rows {
-            let (path, id, git, lf) = row?;
-            if differs(&path, &git, &lf) {
+            let (path, id, git, lf, ok) = row?;
+            if differs(&path, [&git, &lf, &ok]) {
                 out.push(Change { base: base_sha(&path), new: Some(New::Indexed(id)), path: path.clone(), filtered: false });
             }
             listed.insert(path);
@@ -158,9 +159,11 @@ fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<Stri
         mtime: Option<i64>,
         git: Option<String>,
         lf: Option<String>,
+        /// What git was found to store for these bytes, through a filter.
+        proven: Option<String>,
     }
     let others: Vec<Other> = {
-        let mut st = conn.prepare_cached("SELECT path, reason, size, mtime_ns, git_sha, git_sha_lf FROM unmapped")?;
+        let mut st = conn.prepare_cached("SELECT path, reason, size, mtime_ns, git_sha, git_sha_lf, git_proven FROM unmapped")?;
         let rows = st.query_map([], |r| {
             Ok(Other {
                 path: r.get(0)?,
@@ -169,6 +172,7 @@ fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<Stri
                 mtime: r.get(3)?,
                 git: r.get(4)?,
                 lf: r.get(5)?,
+                proven: proven(r.get(6)?),
             })
         })?;
         rows.collect::<Result<_, _>>()?
@@ -200,20 +204,18 @@ fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<Stri
                 return Seen::Same; // new file: reported as changed whatever it holds
             }
             if m.is_file() && m.len() > MAX_FILE_BYTES {
-                let git = root.open(&o.path).ok().and_then(|(mut f, m)| blob_id_stream(&mut f, m.len()).ok());
+                let git = root.open(&o.path).ok().and_then(|(mut f, m)| blob_id_stream(&mut f, m.len(), repo.sha256).ok());
                 return Seen::Hashed { size, mtime, git, lf: None, reason: None };
             }
             match root.read(&o.path) {
                 Ok(b) => {
-                    let (git, lf) = blob_ids(&b);
-                    // The same bytes as last time: what git stores for them is known.
-                    let lf = if o.git.as_ref() == Some(&git) { o.lf.clone() } else { lf };
+                    let (git, lf) = blob_ids(&b, repo.sha256);
                     Seen::Hashed { size, mtime, git: Some(git), lf, reason: None }
                 }
                 Err(b) => Seen::Hashed {
                     size,
                     mtime,
-                    git: b.link_text().map(|t| blob_ids(t.as_bytes()).0),
+                    git: b.link_text().map(|t| blob_ids(t.as_bytes(), repo.sha256).0),
                     lf: None,
                     reason: Some(b.reason()),
                 },
@@ -223,17 +225,18 @@ fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<Stri
     let mut cache = Vec::new();
     for (o, seen) in others.into_iter().zip(seen) {
         let sub = base.get(&o.path).is_some_and(Entry::is_submodule);
-        let (git, lf, reason) = match seen {
+        let (git, lf, ok, reason) = match seen {
             Seen::Gone => continue, // not in `listed`: deleted if the base has it
-            Seen::Same => (o.git, o.lf, o.reason),
+            Seen::Same => (o.git, o.lf, o.proven, o.reason),
             Seen::Hashed { size, mtime, git, lf, reason } => {
+                let ok = o.proven.filter(|_| git == o.git); // the same bytes as last time
                 if git.is_some() {
-                    cache.push((o.path.clone(), size, mtime, git.clone(), lf.clone()));
+                    cache.push((o.path.clone(), size, mtime, git.clone(), lf.clone(), ok.clone()));
                 }
-                (git, lf, reason.map(String::from).unwrap_or(o.reason))
+                (git, lf, ok, reason.map(String::from).unwrap_or(o.reason))
             }
         };
-        if !sub && differs(&o.path, &git, &lf) {
+        if !sub && differs(&o.path, [&git, &lf, &ok]) {
             out.push(Change {
                 base: base_sha(&o.path),
                 new: Some(New::Unmapped(reason)),
@@ -243,8 +246,11 @@ fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<Stri
         }
         listed.insert(o.path);
     }
-    let attributes: Vec<&str> =
-        listed.iter().map(String::as_str).filter(|p| p.rsplit('/').next() == Some(".gitattributes")).collect();
+    // The gate watches them, with the directories.
+    let attributes: Vec<String> = conn
+        .prepare_cached("SELECT path FROM dirs WHERE path LIKE '%attributes' AND mtime_ns <> -1")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
     let asked: Vec<(&str, &str)> = out.iter().filter_map(|c| Some((c.path.as_str(), c.base.as_deref()?))).collect();
     let verdicts = filtered::judge(repo, root, &attributes, &asked)?;
     // What git stores for these bytes is now known: kept, so the next call need not ask.
@@ -263,13 +269,13 @@ fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<Stri
         let tx = conn.unchecked_transaction()?;
         {
             let mut up = tx.prepare(
-                "UPDATE unmapped SET size=?2, mtime_ns=?3, git_sha=?4, git_sha_lf=?5 WHERE path=?1",
+                "UPDATE unmapped SET size=?2, mtime_ns=?3, git_sha=?4, git_sha_lf=?5, git_proven=?6 WHERE path=?1",
             )?;
-            for (p, size, mtime, git, lf) in &cache {
-                up.execute(params![p, size, mtime, git, lf])?;
+            for (p, size, mtime, git, lf, ok) in &cache {
+                up.execute(params![p, size, mtime, git, lf, ok])?;
             }
             for table in ["files", "unmapped"] {
-                let mut up = tx.prepare(&format!("UPDATE {table} SET git_sha_lf=?2 WHERE path=?1"))?;
+                let mut up = tx.prepare(&format!("UPDATE {table} SET git_proven=?2 WHERE path=?1"))?;
                 for (p, sha) in &stored {
                     up.execute(params![p, sha])?;
                 }
@@ -277,11 +283,10 @@ fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<Stri
         }
         tx.commit()?;
     }
-    for (p, e) in base {
-        if !listed.contains(p) && !e.is_submodule() {
-            out.push(Change { path: p.clone(), base: Some(e.sha.clone()), new: None, filtered: false });
-        }
-    }
+    let gone: Vec<(&String, &Entry)> = base.iter().filter(|(p, e)| !listed.contains(*p) && !e.is_submodule()).collect();
+    let left_out = if gone.is_empty() { HashSet::new() } else { repo.left_out()? };
+    let gone = gone.into_iter().filter(|g| !left_out.contains(g.0));
+    out.extend(gone.map(|(p, e)| Change { path: p.clone(), base: Some(e.sha.clone()), new: None, filtered: false }));
     Ok(out)
 }
 
@@ -437,6 +442,10 @@ pub fn run(store: &Store, repo: &Repo, a: &Args) -> Res<Value> {
                     skip("too_large");
                     continue;
                 };
+                if filtered::is_pointer(bytes) {
+                    skip(filtered::REASON);
+                    continue;
+                }
                 // Line numbers are those of the STAGED version, which may not be the
                 // indexed one: map them on its own symbols, then find each in the index.
                 let facts = match extract_blob(path, bytes, a.extractors) {
@@ -482,6 +491,10 @@ pub fn run(store: &Store, repo: &Repo, a: &Args) -> Res<Value> {
             }
         };
         if c.base.is_none() {
+            continue;
+        }
+        if filtered::is_pointer(old) {
+            unmapped.push(json!({"path": path, "reason": filtered::REASON, "side": "base"}));
             continue;
         }
         let facts = match extract_blob(path, old, a.extractors) {

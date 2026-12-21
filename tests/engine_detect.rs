@@ -138,3 +138,55 @@ fn impact_of_a_changed_symbol_is_computed() {
     assert_eq!(v["changed"][0]["impact"]["callers"], 1);
     assert_eq!(v["changed"][0]["impact"]["risk"], "LOW");
 }
+
+fn paths(v: &Value) -> Vec<String> {
+    let mut p: Vec<String> = v["unmapped_files"].as_array().unwrap().iter().map(|u| u["path"].as_str().unwrap().into()).collect();
+    p.sort();
+    p
+}
+
+#[test]
+fn line_endings_do_not_matter_in_text_and_do_in_a_binary_file() {
+    let r = TestRepo::new();
+    r.write("t.md", "a\nb\n");
+    r.write("q.bin", "a\0\nb\n");
+    r.commit("init");
+    r.write("t.md", "a\r\nb\r\n");
+    r.write("q.bin", "a\0\r\nb\r\n");
+    assert_eq!(paths(&r.detect(false)), ["q.bin"]);
+}
+
+#[test]
+fn what_a_sparse_checkout_leaves_out_is_not_deleted() {
+    let r = TestRepo::new();
+    for p in ["in/a.py", "out/b.py"] {
+        r.write(p, "def function f 1 1\n");
+    }
+    r.write("out/n.md", "x\n");
+    r.commit("init");
+    r.git(&["sparse-checkout", "set", "in"]);
+    assert!(!r.root().join("out/b.py").exists());
+    let v = r.detect(false);
+    assert!(paths(&v).is_empty() && v["deleted_symbols"].as_array().unwrap().is_empty(), "{v}");
+    r.remove("in/a.py");
+    assert_eq!(r.detect(false)["deleted_symbols"].as_array().unwrap().len(), 1, "a real one still is");
+}
+
+#[test]
+fn a_repo_with_sha256_ids() {
+    let r = TestRepo { dir: tempfile::tempdir().unwrap() };
+    r.git(&["init", "-q", "--object-format=sha256"]);
+    r.git(&["config", "user.email", "t@example.com"]);
+    r.git(&["config", "user.name", "t"]);
+    r.git(&["config", "core.autocrlf", "false"]);
+    r.write("a.py", "def function f 1 1\n");
+    r.write("n.md", "x\n");
+    let big = "x".repeat(aigraph::index::MAX_FILE_BYTES as usize + 1);
+    r.write("big.md", &big);
+    r.commit("init");
+    let v = r.detect(false);
+    assert!(paths(&v).is_empty() && changed(&v).is_empty(), "{v}");
+    r.write("n.md", "y\n");
+    r.write("big.md", &format!("{big}y"));
+    assert_eq!(paths(&r.detect(false)), ["big.md", "n.md"]);
+}

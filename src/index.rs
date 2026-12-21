@@ -4,7 +4,7 @@
 
 use crate::guard;
 use crate::paths;
-use crate::git::{blob_ids, Repo};
+use crate::git::{blob_ids, Files, Repo};
 use crate::model::{Extractor, FileFacts, Lang, SymbolKind};
 use crate::resolve;
 use crate::safe_fs::{Blocked, Root};
@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Where extractors come from: `extract::for_lang` in production, a fake in tests.
 #[derive(Clone, Copy)]
@@ -56,7 +56,7 @@ pub enum Listing {
     /// Reuse the stored file list (only content may have changed).
     Stored,
     /// A listing already computed by the caller (the freshness gate).
-    Given(Vec<String>),
+    Given(Files),
 }
 
 #[derive(Clone)]
@@ -82,7 +82,7 @@ pub fn now_ns() -> i64 {
 
 /// Discover the repo's files. `git ls-files -co --exclude-standard` (see README for the
 /// measurement against the `ignore` crate walk).
-pub fn discover(repo: &Repo) -> Result<Vec<String>> {
+pub fn discover(repo: &Repo) -> Result<Files> {
     repo.ls_files()
 }
 
@@ -234,7 +234,7 @@ fn blocked_sha(b: &Blocked) -> String {
     format!("{}:{}", b.reason(), b.link_text().unwrap_or(""))
 }
 
-fn process(root: &Root, path: &str, lang: Lang, stored: Option<&Stored>, force: bool, ex: Extractors) -> Work {
+fn process(root: &Root, path: &str, lang: Lang, stored: Option<&Stored>, force: bool, sha256: bool, ex: Extractors) -> Work {
     let settled = |s: &&Stored| !force && s.reason.as_deref() != Some("extractor_unavailable");
     if stored.filter(settled).is_some_and(|s| root.quick_same(path, s.mtime, s.size)) {
         return Work::Unchanged;
@@ -259,7 +259,7 @@ fn process(root: &Root, path: &str, lang: Lang, stored: Option<&Stored>, force: 
         Ok(b) => b,
         Err(Blocked::Gone) => return Work::Gone,
         Err(b) => {
-            let git = b.link_text().map(|t| blob_ids(t.as_bytes()));
+            let git = b.link_text().map(|t| blob_ids(t.as_bytes(), sha256));
             return Work::Unmapped { reason: b.reason().into(), lang: Some(lang), sha: blocked_sha(&b), mtime, size, git };
         }
     };
@@ -267,7 +267,7 @@ fn process(root: &Root, path: &str, lang: Lang, stored: Option<&Stored>, force: 
     if known.is_some_and(|s| s.sha == sha) {
         return Work::Touch { mtime, size };
     }
-    let git = blob_ids(&bytes);
+    let git = blob_ids(&bytes, sha256);
     if let Some(reason) = content_reason(path, &bytes) {
         return Work::Unmapped { reason: reason.into(), lang: Some(lang), sha, mtime, size, git: Some(git) };
     }
@@ -568,34 +568,72 @@ impl FileRows<'_> {
 /// Files edited at once past which their interfaces are not compared: resolve everything.
 const MAX_EDITED: usize = 200;
 
-/// Bring the store up to date with the working tree. `full` wipes and rebuilds. `look`: the
-/// only files whose content may have changed, when the caller has already compared them.
-pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[String]>, full: bool, ex: Extractors) -> Result<Report> {
+/// Bring the store up to date with the working tree. `look`: the only files whose content may
+/// have changed, when the caller has already compared them.
+pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[String]>, ex: Extractors) -> Result<Report> {
+    Ok(write(repo, store, listing, look, None, ex)?.unwrap_or_default())
+}
+
+/// What a build from nothing needs to know.
+pub struct Build<'a> {
+    pub org: Option<&'a str>,
+    /// Build even if another process has just done it.
+    pub again: bool,
+}
+
+/// How long a build waits for the one another process is making.
+const BUILD_WAIT: Duration = Duration::from_secs(600);
+
+/// A new index in place of whatever the store holds, all in one transaction: other processes
+/// see what was there, then the whole of it, never a part. `None`: nothing to do, another
+/// process built one in the meantime.
+pub fn build(repo: &Repo, store: &mut Store, b: &Build, ex: Extractors) -> Result<Option<Report>> {
+    store.conn.busy_timeout(BUILD_WAIT)?;
+    let rep = write(repo, store, Listing::Discover, None, Some(b), ex);
+    store.conn.busy_timeout(store::BUSY)?;
+    rep
+}
+
+fn write(
+    repo: &Repo,
+    store: &mut Store,
+    listing: Listing,
+    look: Option<&[String]>,
+    build: Option<&Build>,
+    ex: Extractors,
+) -> Result<Option<Report>> {
+    let full = build.is_some();
     let t_all = Instant::now();
     let mut rep = Report::default();
     let t0_ns = now_ns();
     let t = Instant::now();
-    let (paths, discovered) = match listing {
-        Listing::Discover => (discover(repo)?, true),
-        Listing::Given(v) => (v, true),
-        Listing::Stored if look.is_some() => (look.unwrap_or_default().to_vec(), false),
-        Listing::Stored => {
+    let mut files = match listing {
+        Listing::Discover => Some(discover(repo)?),
+        Listing::Given(f) => Some(f),
+        Listing::Stored => None,
+    };
+    let discovered = files.is_some();
+    let paths = match &mut files {
+        Some(f) => std::mem::take(&mut f.paths),
+        None if look.is_some() => look.unwrap_or_default().to_vec(),
+        None => {
             let mut v: Vec<String> = Vec::new();
             let mut st = store.conn.prepare("SELECT path FROM files UNION ALL SELECT path FROM unmapped")?;
             for p in st.query_map([], |r| r.get::<_, String>(0))? {
                 v.push(p?);
             }
             v.sort_unstable();
-            (v, false)
+            v
         }
     };
     rep.ms.insert("discover", t.elapsed().as_millis() as u64);
 
     let tx = store.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if full {
-        for t in store::DATA_TABLES {
-            tx.execute(&format!("DELETE FROM {t}"), [])?;
+    if let Some(b) = build {
+        if !b.again && store::Stamp::load(&tx)?.is_current() {
+            return Ok(None);
         }
+        store::reset(&tx, b.org)?;
     }
     // A rebuild loads the tables bare and builds each index once, sorted.
     let indexes = if full { store::drop_indexes(&tx)? } else { Vec::new() };
@@ -613,7 +651,7 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[S
     };
     let works: Vec<Work> = candidates
         .par_iter()
-        .map(|&(i, lang)| process(&root, &paths[i], lang, stored.get(&paths[i]), full, ex))
+        .map(|&(i, lang)| process(&root, &paths[i], lang, stored.get(&paths[i]), full, repo.sha256, ex))
         .collect();
     rep.ms.insert("read_extract", t.elapsed().as_millis() as u64);
 
@@ -692,7 +730,7 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[S
                     "INSERT INTO unmapped(path,reason,lang,blob_sha,size,mtime_ns,git_sha,git_sha_lf) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                      ON CONFLICT(path) DO UPDATE SET reason=excluded.reason, lang=excluded.lang,
                      blob_sha=excluded.blob_sha, size=excluded.size, mtime_ns=excluded.mtime_ns,
-                     git_sha=excluded.git_sha, git_sha_lf=excluded.git_sha_lf",
+                     git_sha=excluded.git_sha, git_sha_lf=excluded.git_sha_lf, git_proven=NULL",
                 )?
                 .execute(params![
                     path,
@@ -719,7 +757,7 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[S
                         rows.delete_file_rows(id, &mut names)?;
                         tx.prepare_cached(
                             "UPDATE files SET lang=?2, blob_sha=?3, size=?4, mtime_ns=?5, is_test=?6, parse_errors=?7,
-                             first_error=?8, exports=?9, git_sha=?10, git_sha_lf=?11, panicked=?12 WHERE id=?1",
+                             first_error=?8, exports=?9, git_sha=?10, git_sha_lf=?11, git_proven=NULL, panicked=?12 WHERE id=?1",
                         )?
                         .execute(params![
                             id,
@@ -792,8 +830,13 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[S
     drop(rows);
     rep.ms.insert("write", t.elapsed().as_millis() as u64);
 
-    if discovered {
-        write_dirs(&tx, &repo.root, &paths, t0_ns)?;
+    if let Some(f) = &files {
+        write_dirs(&tx, repo, &paths, f.at)?;
+        write_git_index(&tx, f)?;
+        // The attributes may be others now, and with them what git stores.
+        for t in ["files", "unmapped"] {
+            tx.execute(&format!("UPDATE {t} SET git_proven=NULL WHERE git_proven IS NOT NULL"), [])?;
+        }
     }
 
     let t = Instant::now();
@@ -805,6 +848,7 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[S
     } else {
         resolve::Stats::default()
     };
+    crate::configs::follow(&root, &tx, t0_ns)?;
     rep.ms.insert("resolve", t.elapsed().as_millis() as u64);
     let t = Instant::now();
     for sql in &indexes {
@@ -825,7 +869,7 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[S
     tx.commit()?;
     rep.ms.insert("commit", t.elapsed().as_millis() as u64);
     rep.ms.insert("total", t_all.elapsed().as_millis() as u64);
-    Ok(rep)
+    Ok(Some(rep))
 }
 
 fn remove_path(rows: &mut FileRows, path: &str, s: &Stored, names: &mut HashSet<String>) -> Result<()> {
@@ -841,9 +885,10 @@ fn remove_path(rows: &mut FileRows, path: &str, s: &Stored, names: &mut HashSet<
 }
 
 /// Every directory holding a listed file, with its mtime: a new or removed entry changes
-/// the directory's mtime, which is how the gate notices new files without listing.
-/// A directory modified after the listing started is stored as 0 (re-checked next time).
-pub(crate) fn write_dirs(tx: &Transaction, root: &Path, paths: &[String], t0_ns: i64) -> Result<()> {
+/// the directory's mtime, which is how the gate notices new files without listing. With them,
+/// the files that say what is ignored and what is converted, even if git ignores those.
+/// What was modified after the listing started is stored as 0 (re-checked next time).
+fn write_dirs(tx: &Transaction, repo: &Repo, paths: &[String], t0_ns: i64) -> Result<()> {
     let mut dirs: HashSet<&str> = HashSet::new();
     dirs.insert("");
     for p in paths {
@@ -856,19 +901,36 @@ pub(crate) fn write_dirs(tx: &Transaction, root: &Path, paths: &[String], t0_ns:
         }
     }
     let dirs: Vec<&str> = dirs.into_iter().collect();
-    let stats: Vec<(String, i64)> = dirs
+    let settled = |m: i64| if m >= t0_ns { 0 } else { m };
+    let mut stats: Vec<(String, i64)> = dirs
         .par_iter()
-        .map(|d| {
-            let m = std::fs::metadata(root.join(d)).map(|m| mtime_ns(&m)).unwrap_or(0);
-            (d.to_string(), if m >= t0_ns { 0 } else { m })
+        .flat_map_iter(|d| {
+            let rules = [".gitignore", ".gitattributes"].map(|f| if d.is_empty() { f.into() } else { format!("{d}/{f}") });
+            let rules = rules.map(|p| (mtime_of(&repo.root.join(&p)), p)).into_iter().filter(|r| r.0 != NO_FILE);
+            let dir = (mtime_of(&repo.root.join(d)), d.to_string());
+            std::iter::once(dir).chain(rules).map(|(m, p)| (p, settled(m)))
         })
         .collect();
+    stats.extend(repo.info_files().iter().map(|p| (p.to_string_lossy().into_owned(), settled(mtime_of(p)))));
     tx.execute("DELETE FROM dirs", [])?;
     let mut ins = tx.prepare_cached("INSERT INTO dirs(path, mtime_ns) VALUES(?1,?2)")?;
     for (d, m) in stats {
         ins.execute(params![d, m])?;
     }
     Ok(())
+}
+
+pub const NO_FILE: i64 = -1;
+
+pub fn mtime_of(p: &Path) -> i64 {
+    let quick = crate::quick_stat::quick_stat(p).map(|s| s.0);
+    quick.or_else(|| std::fs::metadata(p).ok().map(|m| mtime_ns(&m))).unwrap_or(NO_FILE)
+}
+
+/// Git's index as it was when the files were listed: `mtime size tracked`.
+fn write_git_index(conn: &rusqlite::Connection, f: &Files) -> Result<()> {
+    let mtime = if f.index.0 >= f.at { 0 } else { f.index.0 };
+    store::set_meta(conn, "git_index", &format!("{mtime} {} {}", f.index.1, f.tracked))
 }
 
 /// sha1 over sorted `path\0sha\n` of every indexed-language file (mapped or not).

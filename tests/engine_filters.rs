@@ -89,8 +89,62 @@ fn an_lfs_file_with_other_content_is_a_change() {
     r.write("longer.bin", &format!("{BODY}#\n"));
     r.write("b.py", &BODY.replace("real", "fake"));
     let v = r.detect(false);
-    assert_eq!(unmapped(&v), ["longer.bin:unsupported_extension", "same_size.bin:unsupported_extension"]);
+    // `b.py` is mapped, but its base is a pointer: what it had before is not known.
+    assert_eq!(unmapped(&v), ["b.py:filtered", "longer.bin:unsupported_extension", "same_size.bin:unsupported_extension"]);
     assert_eq!(changed(&v), ["big"]);
+}
+
+#[test]
+fn symbols_deleted_from_an_lfs_source_are_not_lost_in_silence() {
+    let base_side = |v: &Value| v["unmapped_files"][0]["side"] == "base";
+    let r = lfs(&[("b.py", &pointer(BODY))]);
+    r.write("b.py", "def function other 1 1\n");
+    let v = r.detect(false);
+    assert!(unmapped(&v) == ["b.py:filtered"] && base_side(&v), "{v}");
+    r.remove("b.py");
+    let v = r.detect(false);
+    assert!(unmapped(&v) == ["b.py:filtered"] && base_side(&v), "{v}");
+    // Staged, both sides are pointers.
+    r.write("b.py", &pointer("another"));
+    r.git(&["add", "b.py"]);
+    assert_eq!(unmapped(&r.detect(true)), ["b.py:filtered"]);
+}
+
+/// What is known about a file must not depend on what was asked before.
+#[test]
+fn what_was_proven_ends_with_the_attributes_it_was_proven_under() {
+    for asked_before in [false, true] {
+        for file in [".gitattributes", ".git/info/attributes"] {
+            let r = lfs(&[("a.bin", &pointer(BODY)), ("b.py", &pointer(BODY))]);
+            let rules = std::fs::read_to_string(r.root().join(".gitattributes")).unwrap();
+            if file != ".gitattributes" {
+                r.write(".gitattributes", "# none\n");
+                r.commit("moved");
+                r.write(file, &rules);
+                tick();
+            }
+            r.write("a.bin", BODY);
+            r.write("b.py", BODY);
+            if asked_before {
+                assert_eq!(unmapped(&r.detect(false)), Vec::<String>::new());
+            }
+            r.write(file, "# no filters now\n");
+            let v = r.detect(false);
+            assert!(unmapped(&v).contains(&"a.bin:unsupported_extension".into()), "{file} {asked_before} {v}");
+            assert_eq!(changed(&v), ["big"], "{file} {asked_before}");
+        }
+    }
+}
+
+#[test]
+fn another_file_with_the_same_size_and_mtime_is_not_the_clean_one() {
+    let r = filtered("*.dat filter=up\n", &[("a.dat", "live\n")]);
+    let (a, b) = (r.root().join("a.dat"), r.root().join("b.tmp"));
+    std::fs::write(&b, "dead\n").unwrap();
+    set_mtime(&b, mtime(&a));
+    std::fs::rename(&b, &a).unwrap();
+    assert!(r.git(&["status", "--porcelain"]).contains("a.dat"), "git sees it");
+    assert_eq!(unmapped(&r.detect(false)), ["a.dat:filtered"]);
 }
 
 #[test]
@@ -275,6 +329,12 @@ fn only_a_repo_with_filters_pays_for_them() {
     assert_eq!(spawned(&plain), ["ls-tree"]);
     plain.write("n.md", "y\n");
     plain.write("a.py", "x = 2\n");
+    assert_eq!(spawned(&plain), ["ls-tree", "cat-file"]);
+    // Git's index was written again and tracks the same files: that takes one look at them,
+    // once, and no listing of the work tree.
+    plain.git(&["add", "n.md"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(spawned(&plain), ["ls-files", "ls-tree", "cat-file"]);
     assert_eq!(spawned(&plain), ["ls-tree", "cat-file"]);
     let with = filtered("*.dat filter=up\n", &[("a.dat", "live\n")]);
     assert_eq!(spawned(&with), ["ls-files", "ls-tree", "check-attr", "ls-files"]); // the first lists the repo

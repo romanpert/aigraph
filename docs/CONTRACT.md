@@ -33,8 +33,15 @@ script). Change it here first, then the code.
 `path\0blob_sha\n` of tracked+untracked indexed-language files that differ from
 HEAD), `indexed_at`, `tool_version`, `schema_version`.
 
-The files that say what an import means (`tsconfig*.json`, `jsconfig*.json`, `package.json`,
-`Cargo.toml`) are watched the same way: an edit to one of them alone also makes the index stale.
+The files that say what an import means (`tsconfig*.json`, `jsconfig*.json`, whatever they
+extend by a relative path, `package.json`, `Cargo.toml`) are watched the same way: an edit to one
+of them alone also makes the index stale. So does a change of what is listed: `.gitignore`,
+`.git/info/exclude`, `git add -f`, `git rm --cached`. (The user's global excludes file is not
+watched: `aigraph index` lists again.)
+
+A build from nothing is one transaction. Other processes wait for it and use it; one that is
+cut short leaves no index, and the next call builds it. A `--db` that names a database of
+another program is refused (`usage`) and never written.
 
 Every read command, and every MCP tool call, first computes HEAD and the dirty fingerprint:
 - equal to the stamp → answer, with `"fresh": true` and the stamp in `index`.
@@ -69,7 +76,9 @@ A file is `unmapped` with a stable reason: `unsupported_extension`, `binary`, `g
 `extractor_unavailable`; in `detect-changes` also `filtered`: git stores the file through a
 filter, its stat is not the one git last saw clean, and only the filter could tell whether it
 changed. (A Git LFS file is compared with its pointer, by size and sha256.) An indexed file is
-listed there and mapped as well, which may list too much. A file whose extractor panics stays in `files` with a fixed parse
+listed there and mapped as well, which may list too much. With `"side":"base"`, the base is a
+Git LFS pointer: symbols deleted since are not known. What a sparse checkout leaves out is not a
+change. A file whose extractor panics stays in `files` with a fixed parse
 error and no symbols of its own; `detect-changes` lists it as `extractor_panicked`.
 
 Ambiguity: a bare name matching several symbols → exit 2 `ambiguous` with up to 20
@@ -82,7 +91,7 @@ level when a route or more than 10 files with production callers are reached.
 
 ## Schema (SQLite, owner: `store.rs`)
 
-`meta(key PK, value)` (also `configs`, `ts_config`, `rust_tree`: what imports meant) · `files(id PK, path UNIQUE, lang, blob_sha, size, is_test, parse_errors, first_error, panicked, exports NULL, mtime_ns, git_sha, git_sha_lf)`, where `git_sha_lf` is the id git stores when it is not that of the file ·
+`meta(key PK, value)` (also `configs`, `ts_config`, `rust_tree`: what imports meant) · `files(id PK, path UNIQUE, lang, blob_sha, size, is_test, parse_errors, first_error, panicked, exports NULL, mtime_ns, git_sha, git_sha_lf, git_proven)`, where `git_sha_lf` is the id with CRLF folded to LF (text only) and `git_proven` the one git was found to store through a filter ·
 `symbols(id PK, file_id, kind, name, qualname, start_line, end_line, parent_id, signature, doc, exported)` ·
 `imports(file_id, local, module, imported, level, line, reexport, target_file_id NULL, target_symbol_id NULL, confidence NULL)` ·
 `refs(id PK, file_id, from_symbol_id NULL, kind, name, receiver, line)` — raw, per file ·

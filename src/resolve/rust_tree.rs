@@ -49,7 +49,7 @@ impl Manifest {
         if root.stat(path).ok()?.len() > MAX_MANIFEST {
             return None;
         }
-        let v: toml::Table = toml::from_str(&root.read_to_string(path)?).ok()?;
+        let v: toml::Table = toml::from_str(&root.read_config(path)?).ok()?;
         let dir = parent_dir(path).to_string();
         let text = |v: Option<&Value>, key: &str| v.and_then(|v| v.get(key)).and_then(Value::as_str).map(String::from);
         let name = text(v.get("package"), "name");

@@ -368,7 +368,7 @@ impl TsLoader<'_> {
 
     fn parse(&mut self, rel: &str, depth: u32) -> Option<TsCfg> {
         self.reads += 1;
-        let text = self.root.read_to_string(rel)?;
+        let text = self.root.read_config(rel)?;
         let v: serde_json::Value = serde_json::from_str(&strip_jsonc(&text)).ok()?;
         let dir = parent_dir(rel).to_string();
         let mut cfg = TsCfg { base_url: None, paths: Vec::new(), paths_base: dir.clone() };
@@ -508,7 +508,7 @@ impl Ctx {
         }
         c.build_py_modules();
         let root = Root::new(root);
-        c.load_ts(&root);
+        crate::configs::set_read(conn, c.load_ts(&root))?;
         c.load_rust(conn, &root)?;
         Ok(c)
     }
@@ -672,7 +672,8 @@ impl Ctx {
         }
     }
 
-    fn load_ts(&mut self, root: &Root) {
+    /// Returns every tsconfig asked for, found or not.
+    fn load_ts(&mut self, root: &Root) -> Vec<String> {
         let mut loader = TsLoader { root, seen: FxMap::default(), reads: 0 };
         let mut cfgs: FxMap<String, Rc2<TsCfg>> = FxMap::default();
         let mut pkgs = FxMap::default();
@@ -690,7 +691,7 @@ impl Ctx {
                     cfgs.insert(parent_dir(p).to_string(), c);
                 }
             } else if name == "package.json" {
-                if let Some(t) = root.read_to_string(p) {
+                if let Some(t) = root.read_config(p) {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
                         if let Some(n) = v.get("name").and_then(|x| x.as_str()) {
                             pkgs.insert(n.to_string(), parent_dir(p).to_string());
@@ -702,6 +703,7 @@ impl Ctx {
         self.work.tsconfig = loader.reads;
         self.ts_cfgs = cfgs;
         self.pkgs = pkgs;
+        loader.seen.into_keys().collect()
     }
 
     fn pick_nearest(&self, cands: &[usize], from: usize) -> Option<usize> {

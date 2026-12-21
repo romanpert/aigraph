@@ -1,6 +1,7 @@
 //! SQLite store: schema, open (read-write or read-only), meta and the stamp.
 //! One writer at a time (`BEGIN IMMEDIATE`), WAL so readers never block.
 
+use crate::error::{Fail, Res};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
@@ -13,6 +14,9 @@ pub struct Store {
     pub conn: Connection,
     pub read_only: bool,
     pub path: PathBuf,
+    /// Do the ids in `git_proven` still hold? Not when the attributes files changed since
+    /// and the index could not be written.
+    pub proven: bool,
 }
 
 const SCHEMA: &str = r#"
@@ -22,10 +26,10 @@ CREATE TABLE IF NOT EXISTS files(
   size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, is_test INTEGER NOT NULL,
   parse_errors INTEGER NOT NULL, first_error TEXT, exports TEXT,
   panicked INTEGER NOT NULL DEFAULT 0,
-  git_sha TEXT, git_sha_lf TEXT);
+  git_sha TEXT, git_sha_lf TEXT, git_proven TEXT);
 CREATE TABLE IF NOT EXISTS unmapped(
   path TEXT PRIMARY KEY, reason TEXT NOT NULL, lang TEXT, blob_sha TEXT, size INTEGER, mtime_ns INTEGER,
-  git_sha TEXT, git_sha_lf TEXT);
+  git_sha TEXT, git_sha_lf TEXT, git_proven TEXT);
 CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS symbols(
   id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
@@ -71,11 +75,39 @@ CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
   name_tokens, qualname, path, signature, doc, content='', contentless_delete=1);
 "#;
 
-/// Tables wiped by `index --full` (meta keeps org_id).
-pub const DATA_TABLES: &[&str] = &[
-    "files", "unmapped", "dirs", "symbols", "imports", "refs", "edges", "routes", "route_paths", "routers",
-    "symbols_fts",
-];
+/// Empty tables, whatever schema was there. Only for a file that holds an index, or nothing.
+pub fn reset(conn: &Connection, org: Option<&str>) -> Result<()> {
+    conn.execute_batch("DROP TABLE IF EXISTS symbols_fts")?; // first: it owns other tables
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for t in tables {
+        conn.execute_batch(&format!("DROP TABLE \"{t}\""))?;
+    }
+    conn.execute_batch(SCHEMA)?;
+    if let Some(org) = org {
+        set_meta(conn, "org_id", org)?;
+    }
+    Ok(())
+}
+
+/// No tables: a file just made, or one whose first build was cut short.
+fn is_blank(conn: &Connection) -> Result<bool> {
+    Ok(!conn.prepare("SELECT 1 FROM sqlite_master")?.exists([])?)
+}
+
+/// `--db` can name any file: one that is not ours is never written.
+fn refuse_foreign(conn: &Connection, path: &Path) -> Res<()> {
+    let ours = || -> Result<bool> {
+        let fts = conn.prepare("SELECT 1 FROM sqlite_master WHERE name='symbols_fts'")?.exists([])?;
+        Ok(fts && get_meta(conn, "schema_version")?.is_some_and(|v| !v.is_empty()))
+    };
+    if is_blank(conn)? || ours()? {
+        return Ok(());
+    }
+    Err(Fail::usage(format!("{} is a database, but not an aigraph index: it is left as it is", path.display())))
+}
 
 /// Drop the secondary indexes for a bulk load; returns the SQL that recreates them.
 pub fn drop_indexes(conn: &Connection) -> Result<Vec<String>> {
@@ -89,10 +121,21 @@ pub fn drop_indexes(conn: &Connection) -> Result<Vec<String>> {
     Ok(rows.into_iter().map(|r| r.1).collect())
 }
 
+/// How long to wait for another process that is writing.
+pub const BUSY: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn pragmas(conn: &Connection, rw: bool) -> Result<()> {
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.busy_timeout(BUSY)?;
     if rw {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // (With several processes on a new file, this one does not wait its turn by itself.)
+        let mut tries = 0;
+        while let Err(e) = conn.pragma_update(None, "journal_mode", "WAL") {
+            tries += 1;
+            if tries > 100 || e.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy) {
+                return Err(e.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
@@ -103,15 +146,29 @@ fn pragmas(conn: &Connection, rw: bool) -> Result<()> {
 
 impl Store {
     /// Open an existing DB (read-write when the file allows it, else read-only).
-    pub fn open(path: &Path) -> Result<Store> {
+    pub fn open(path: &Path) -> Res<Store> {
+        Store::open_with(path, OpenFlags::empty())
+    }
+
+    /// Open a DB, or an empty file where there is none: its tables come with the first build.
+    pub fn create(path: &Path) -> Res<Store> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
+        }
+        Store::open_with(path, OpenFlags::SQLITE_OPEN_CREATE)
+    }
+
+    fn open_with(path: &Path, extra: OpenFlags) -> Res<Store> {
+        let store = |conn, read_only| Store { conn, read_only, path: path.to_path_buf(), proven: true };
         let ro_file = std::fs::metadata(path).map(|m| m.permissions().readonly()).unwrap_or(false);
         if !ro_file {
             if let Ok(conn) = Connection::open_with_flags(
                 path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | extra,
             ) {
+                refuse_foreign(&conn, path)?;
                 if pragmas(&conn, true).is_ok() {
-                    return Ok(Store { conn, read_only: false, path: path.to_path_buf() });
+                    return Ok(store(conn, false));
                 }
             }
         }
@@ -120,19 +177,13 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("open {}", path.display()))?;
+        refuse_foreign(&conn, path)?;
         pragmas(&conn, false)?;
-        Ok(Store { conn, read_only: true, path: path.to_path_buf() })
+        Ok(store(conn, true))
     }
 
-    /// Create (or open) a DB with the schema in place.
-    pub fn create(path: &Path) -> Result<Store> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("mkdir {}", dir.display()))?;
-        }
-        let conn = Connection::open(path).with_context(|| format!("create {}", path.display()))?;
-        pragmas(&conn, true)?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn, read_only: false, path: path.to_path_buf() })
+    pub fn is_blank(&self) -> Result<bool> {
+        is_blank(&self.conn)
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -193,6 +244,11 @@ impl Stamp {
             symbols: g("count_symbols")?.parse().unwrap_or(0),
             edges: g("count_edges")?.parse().unwrap_or(0),
         })
+    }
+
+    /// Written by this very version?
+    pub fn is_current(&self) -> bool {
+        self.schema_version == SCHEMA_VERSION && self.tool_version == TOOL_VERSION
     }
 
     pub fn to_json(&self, fresh: bool) -> Value {

@@ -1,6 +1,7 @@
-//! Files that are not indexed but say what an import means: tsconfig, package.json and
-//! Cargo.toml. An edit to one of them alone must also make the graph stale, so their stat
-//! and content id are kept in the store, one per line.
+//! Files that are not indexed but say what an import means: tsconfig (and whatever it
+//! extends, of any name, ignored by git or not), package.json and Cargo.toml. An edit to one
+//! of them alone must also make the graph stale, so their stat and content id are kept in
+//! the store, one per line.
 
 use crate::index::{content_sha, mtime_ns};
 use crate::safe_fs::Root;
@@ -8,7 +9,7 @@ use crate::store::{get_meta, set_meta};
 use anyhow::Result;
 use rayon::prelude::*;
 use rusqlite::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn is_config(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -46,12 +47,45 @@ fn look(root: &Root, path: &str, was: Option<&Seen>) -> Option<Seen> {
     }
 }
 
-fn now(root: &Root, was: &BTreeMap<String, Seen>, listing: Option<&[String]>) -> BTreeMap<String, Seen> {
-    let paths: Vec<&String> = match listing {
-        Some(l) => l.iter().filter(|p| is_config(p)).collect(),
-        None => was.keys().collect(),
-    };
-    paths.into_par_iter().filter_map(|p| Some((p.clone(), look(root, p, was.get(p))?))).collect()
+/// The tsconfigs the resolver asked for, found or not (one that appears counts as well).
+pub fn set_read(conn: &Connection, mut paths: Vec<String>) -> Result<()> {
+    paths.sort_unstable();
+    set_meta(conn, "configs_read", &paths.join("\n"))
+}
+
+fn read(conn: &Connection) -> Result<Vec<String>> {
+    Ok(get_meta(conn, "configs_read")?.unwrap_or_default().lines().map(String::from).collect())
+}
+
+fn now(root: &Root, conn: &Connection, was: &BTreeMap<String, Seen>, listing: Option<&[String]>) -> Result<BTreeMap<String, Seen>> {
+    let mut paths: BTreeSet<String> = read(conn)?.into_iter().collect();
+    match listing {
+        Some(l) => paths.extend(l.iter().filter(|p| is_config(p)).cloned()),
+        None => paths.extend(was.keys().cloned()),
+    }
+    Ok(paths.into_par_iter().filter_map(|p| look(root, &p, was.get(&p)).map(|s| (p, s))).collect())
+}
+
+fn store(conn: &Connection, all: &BTreeMap<String, Seen>) -> Result<()> {
+    // (A path with a line break cannot be written down: it is not watched.)
+    let lines = all.iter().filter(|(p, _)| !p.contains('\n')).map(|(p, s)| format!("{} {} {} {p}\n", s.mtime, s.size, s.sha));
+    set_meta(conn, "configs", &lines.collect::<String>())
+}
+
+/// After resolving: remember those it read for the first time. One written since `t0` may
+/// have been read before that: it is kept as changed, to be looked at again.
+pub fn follow(root: &Root, conn: &Connection, t0: i64) -> Result<()> {
+    let mut all = stored(conn)?;
+    let before = all.len();
+    for p in read(conn)? {
+        if let (false, Some(mut s)) = (all.contains_key(&p), look(root, &p, None)) {
+            if s.mtime >= t0 {
+                s = Seen { mtime: 0, size: 0, sha: "-".into() };
+            }
+            all.insert(p, s);
+        }
+    }
+    if all.len() > before { store(conn, &all) } else { Ok(()) }
 }
 
 /// Paths of those whose content is another in `a` and `b`.
@@ -66,18 +100,35 @@ fn differ(a: &BTreeMap<String, Seen>, b: &BTreeMap<String, Seen>) -> Vec<String>
 /// The configs that changed, appeared or went. `listing`: the files there are, if known.
 pub fn changed(root: &Root, conn: &Connection, listing: Option<&[String]>) -> Result<Vec<String>> {
     let was = stored(conn)?;
-    Ok(differ(&was, &now(root, &was, listing)))
+    Ok(differ(&was, &now(root, conn, &was, listing)?))
 }
 
 /// Remember them as they are now. Did any change?
 pub fn refresh(root: &Root, conn: &Connection, listing: Option<&[String]>) -> Result<bool> {
     let was = stored(conn)?;
-    let now = now(root, &was, listing);
+    let now = now(root, conn, &was, listing)?;
     if was == now {
         return Ok(false);
     }
-    // (A path with a line break cannot be written down: it is not watched.)
-    let lines = now.iter().filter(|(p, _)| !p.contains('\n')).map(|(p, s)| format!("{} {} {} {p}\n", s.mtime, s.size, s.sha));
-    set_meta(conn, "configs", &lines.collect::<String>())?;
+    store(conn, &now)?;
     Ok(!differ(&was, &now).is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_written_while_it_was_read_is_looked_at_again() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("base.json"), "{}").unwrap();
+        let root = Root::new(dir.path());
+        for (t0, again) in [(i64::MAX, 0), (0, 1)] {
+            let conn = Connection::open_in_memory().unwrap();
+            crate::store::reset(&conn, None).unwrap();
+            set_read(&conn, vec!["base.json".into(), "missing.json".into()]).unwrap();
+            follow(&root, &conn, t0).unwrap();
+            assert_eq!(changed(&root, &conn, None).unwrap().len(), again);
+        }
+    }
 }

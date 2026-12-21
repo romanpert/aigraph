@@ -191,36 +191,26 @@ fn run_index(opts: &Opts, full: bool, is_index: bool) -> Res<Value> {
 
 fn build_index(repo: &Repo, opts: &Opts, full: bool, is_index: bool) -> Res<Value> {
     let path = fresh::db_path(repo, opts);
-    if !path.exists() {
-        let (store, rep) = fresh::create(repo, &path, opts)?;
-        return Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)));
-    }
-    let mut store = Store::open(&path)?;
+    let mut store = if path.exists() { Store::open(&path)? } else { Store::create(&path)? };
     if store.read_only {
         return Err(Fail::new("read_only", 1, format!("{} is read-only", path.display())));
     }
-    let stamp = store.stamp()?;
-    fresh::check_org(&stamp, opts)?;
-    let mismatch = fresh::check_versions(&stamp).is_err();
-    if mismatch && !full && !is_index {
-        fresh::check_versions(&stamp)?;
+    let mut stamp = store.stamp()?;
+    let blank = store.is_blank()?;
+    if !blank {
+        fresh::check_org(&stamp, opts)?;
+        if !full && !is_index {
+            fresh::check_versions(&stamp)?;
+        }
     }
-    if full || mismatch {
-        if mismatch {
-            // A different schema may not even have the tables: start from an empty file.
-            drop(store);
-            for suffix in ["", "-wal", "-shm"] {
-                let p = PathBuf::from(format!("{}{suffix}", path.display()));
-                if p.exists() {
-                    std::fs::remove_file(&p)?;
-                }
-            }
-            let opts2 = Opts { org: opts.org.clone().or(stamp.org_id.clone()), ..opts.clone() };
-            let (store, rep) = fresh::create(repo, &path, &opts2)?;
+    if full || blank || !stamp.is_current() {
+        let org = opts.org.clone().or(stamp.org_id);
+        let b = index::Build { org: org.as_deref(), again: full };
+        if let Some(rep) = index::build(repo, &mut store, &b, opts.extractors)? {
             return Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)));
         }
-        let rep = index::update(repo, &mut store, Listing::Discover, None, true, opts.extractors)?;
-        return Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)));
+        stamp = store.stamp()?;
+        fresh::check_org(&stamp, opts)?;
     }
     let (listing, look) = match is_index {
         true => (Listing::Discover, None),
@@ -229,7 +219,7 @@ fn build_index(repo: &Repo, opts: &Opts, full: bool, is_index: bool) -> Res<Valu
             (listing, Some(look))
         }
     };
-    let rep = index::update(repo, &mut store, listing, look.as_deref(), false, opts.extractors)?;
+    let rep = index::update(repo, &mut store, listing, look.as_deref(), opts.extractors)?;
     Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)))
 }
 
@@ -240,7 +230,7 @@ fn bench_discover(opts: &Opts, runs: u32) -> Res<Value> {
     let (mut a, mut b) = (Vec::new(), Vec::new());
     for _ in 0..runs.max(1) {
         let t = std::time::Instant::now();
-        a = index::discover(&repo)?;
+        a = index::discover(&repo)?.paths;
         git_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         let t = std::time::Instant::now();
         b = index::discover_walk(&repo.root);

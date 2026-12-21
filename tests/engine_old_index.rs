@@ -26,10 +26,16 @@ fn age(p: &Path, by: Duration) {
     std::fs::File::options().write(true).open(p).unwrap().set_modified(SystemTime::now() - by).unwrap();
 }
 
+fn with_tables(p: &Path) -> Store {
+    let s = Store::create(p).unwrap();
+    aigraph::store::reset(&s.conn, None).unwrap();
+    s
+}
+
 /// An index as `schema` left it, last written `days` ago.
 fn leave(r: &TestRepo, name: &str, schema: &str, by: Duration) -> PathBuf {
     let p = dir(r).join(name);
-    let s = Store::create(&p).unwrap();
+    let s = with_tables(&p);
     aigraph::store::set_meta(&s.conn, "schema_version", schema).unwrap();
     drop(s);
     age(&p, by);
@@ -113,12 +119,12 @@ fn one_that_is_open_is_never_touched() {
 
 #[test]
 fn an_older_version_starts_again_from_nothing() {
-    // What it does when its file is gone: `Store::create` at the same path.
+    // What it does when its file is gone: a new one at the same path.
     let r = repo();
     let old = leave(&r, "index-2.db", "2", 30 * DAY);
     r.index();
     assert!(!old.exists());
-    let again = Store::create(&old).unwrap();
+    let again = with_tables(&old);
     aigraph::store::set_meta(&again.conn, "schema_version", "2").unwrap();
     drop(again);
     r.index();
@@ -156,7 +162,7 @@ fn a_session_that_keeps_calling_never_reads_a_broken_index() {
             }
             std::thread::sleep(Duration::from_micros(turn * 137 % 5000)); // each side wins some
             if !path.exists() {
-                let st = Store::create(&path).unwrap();
+                let st = with_tables(&path);
                 aigraph::store::set_meta(&st.conn, "schema_version", "2").unwrap();
                 built += 1;
                 continue;
@@ -209,7 +215,7 @@ fn an_index_kept_elsewhere_removes_nothing() {
     let old = leave(&r, "index-2.db", "2", 30 * DAY);
     let elsewhere = tempfile::tempdir().unwrap();
     let beside = elsewhere.path().join("index-1.db");
-    drop(Store::create(&beside).unwrap());
+    drop(with_tables(&beside));
     age(&beside, 30 * DAY);
     let opts = Opts { db: Some(elsewhere.path().join("mine.db")), ..r.opts() };
     run_cmd(&opts, &Cmd::Index { full: true }).unwrap();

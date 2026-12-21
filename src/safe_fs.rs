@@ -103,7 +103,10 @@ impl Root {
         Ok(buf)
     }
 
-    pub fn read_to_string(&self, rel: &str) -> Option<String> {
-        self.read(rel).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    /// The text of a config file; one too large to be one is not read.
+    pub fn read_config(&self, rel: &str) -> Option<String> {
+        let small = self.stat(rel).is_ok_and(|m| m.len() <= crate::index::MAX_FILE_BYTES);
+        let bytes = small.then(|| self.read(rel).ok()).flatten()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 }

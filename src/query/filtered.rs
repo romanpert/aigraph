@@ -2,7 +2,7 @@
 //! `working-tree-encoding`. Their blob is never the id of the file, so different ids do not
 //! mean a change, and converting the file would run a program the repo names. Instead:
 //! 1. the git index records the stat each file had when git last saw it clean. A file that
-//!    still has it is unchanged, whatever the conversion;
+//!    still has it (mtime, ctime and size) is unchanged, whatever the conversion;
 //! 2. a Git LFS pointer holds the size and the sha256 of the file;
 //! 3. otherwise nobody can tell without the filter: `Unknown`, listed as `filtered`.
 
@@ -13,6 +13,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 
 pub const REASON: &str = "filtered";
 
@@ -24,10 +25,10 @@ pub enum Verdict {
 }
 
 /// Judge files whose id differs from their base blob: `(path, base blob)`. Only the paths
-/// git converts are in the answer. `attributes`: every `.gitattributes` of the repo; if none
+/// git converts are in the answer. `attributes`: every attributes file of the repo; if none
 /// names a conversion, no process is spawned.
-pub fn judge(repo: &Repo, root: &Root, attributes: &[&str], asked: &[(&str, &str)]) -> Result<HashMap<String, Verdict>> {
-    if asked.is_empty() || !names_a_conversion(repo, root, attributes) {
+pub fn judge(repo: &Repo, root: &Root, attributes: &[String], asked: &[(&str, &str)]) -> Result<HashMap<String, Verdict>> {
+    if asked.is_empty() || !names_a_conversion(root, attributes) {
         return Ok(HashMap::new());
     }
     let filters = repo.conversions(asked.iter().map(|a| a.0))?;
@@ -40,7 +41,7 @@ pub fn judge(repo: &Repo, root: &Root, attributes: &[&str], asked: &[(&str, &str
     for &(path, base) in asked {
         let Some(filter) = filters.get(path) else { continue };
         let same_stat = clean.get(path).filter(|c| {
-            root.stat(path).is_ok_and(|m| m.is_file() && mtime_ns(&m) == c.mtime && m.len() as u32 == c.size)
+            root.stat(path).is_ok_and(|m| m.is_file() && mtime_ns(&m) == c.mtime && ctime_ns(&m) == c.ctime && m.len() as u32 == c.size)
         });
         let verdict = match same_stat {
             Some(c) if c.sha == base => Verdict::Same,
@@ -61,15 +62,35 @@ pub fn judge(repo: &Repo, root: &Root, attributes: &[&str], asked: &[(&str, &str
 
 /// Does any attributes file name a conversion? A wrong yes costs one process; an unreadable
 /// or oversized file counts as a yes.
-fn names_a_conversion(repo: &Repo, root: &Root, attributes: &[&str]) -> bool {
+fn names_a_conversion(root: &Root, attributes: &[String]) -> bool {
     let names = |b: &[u8]| {
         ["filter", "ident", "working-tree-encoding"].iter().any(|w| b.windows(w.len()).any(|x| x == w.as_bytes()))
     };
-    std::fs::read(repo.common_dir.join("info").join("attributes")).is_ok_and(|b| names(&b))
-        || attributes.iter().any(|p| match root.stat(p) {
+    attributes.iter().any(|p| match Path::new(p).is_absolute() {
+        // `info/attributes`, in the git dir.
+        true => std::fs::metadata(p).is_ok_and(|m| m.len() > MAX_FILE_BYTES || std::fs::read(p).map_or(true, |b| names(&b))),
+        false => match root.stat(p) {
             Ok(m) if m.len() <= MAX_FILE_BYTES => root.read(p).map_or(true, |b| names(&b)),
             _ => true,
-        })
+        },
+    })
+}
+
+/// What git keeps as ctime: on Windows, the creation time.
+#[cfg(windows)]
+fn ctime_ns(m: &std::fs::Metadata) -> i64 {
+    let since = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    since.map_or(0, |d| d.as_nanos() as i64)
+}
+#[cfg(unix)]
+fn ctime_ns(m: &std::fs::Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    m.ctime() * 1_000_000_000 + m.ctime_nsec()
+}
+
+/// Is this blob a Git LFS pointer, not the content of the file?
+pub fn is_pointer(blob: &[u8]) -> bool {
+    blob.len() as u64 <= MAX_POINTER && parse_pointer(blob).is_some()
 }
 
 /// Git LFS never writes a pointer of 1024 bytes or more.

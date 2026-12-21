@@ -159,7 +159,7 @@ mod tests {
         fail::IN_RESOLVE.set(true);
         assert!(run_guarded(&opts, &Cmd::Index { full: false }).is_err());
         fail::IN_RESOLVE.set(false);
-        assert_eq!(run_guarded(&opts, &Cmd::Status).unwrap_err().code, "rebuild_required");
+        assert_eq!(run_guarded(&opts, &Cmd::Status).unwrap_err().code, "stale", "no index yet");
         assert_eq!(run_guarded(&opts, &Cmd::Index { full: false }).unwrap()["index"]["symbols"], 2);
     }
 }

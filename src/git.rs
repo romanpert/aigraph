@@ -7,7 +7,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,6 +20,20 @@ pub struct Repo {
     pub git_dir: PathBuf,
     /// Shared git dir (refs, objects).
     pub common_dir: PathBuf,
+    /// Object ids are SHA-256, not SHA-1.
+    pub sha256: bool,
+}
+
+/// The file list, and what it takes to know later that it is still the same.
+#[derive(Debug, Clone)]
+pub struct Files {
+    /// Tracked + untracked-not-ignored, repo-relative, sorted, no repeats.
+    pub paths: Vec<String>,
+    /// Id of the tracked ones (see `Repo::tracked`).
+    pub tracked: String,
+    /// mtime and size of git's index, and the time, all taken before listing.
+    pub index: (i64, i64),
+    pub at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +62,8 @@ impl Entry {
 pub struct Clean {
     pub sha: String,
     pub mtime: i64,
+    /// Change time; on Windows, for git, the creation time.
+    pub ctime: i64,
     /// Modulo 2^32, as git keeps it.
     pub size: u32,
 }
@@ -101,7 +117,8 @@ impl Repo {
                 if Path::new(c).is_absolute() { PathBuf::from(c) } else { git_dir.join(c) }
             })
             .unwrap_or_else(|| git_dir.clone());
-        Repo { root, git_dir, common_dir }
+        let sha256 = has_sha256_ids(&common_dir);
+        Repo { root, git_dir, common_dir, sha256 }
     }
 
     /// HEAD commit id, read from files; `None` on an unborn branch. Falls back to
@@ -173,10 +190,45 @@ impl Repo {
         Ok(out.stdout)
     }
 
-    /// Tracked + untracked-not-ignored files, repo-relative, sorted, deduplicated.
-    pub fn ls_files(&self) -> Result<Vec<String>> {
-        let out = self.git(&["ls-files", "-z", "-co", "--exclude-standard"])?;
-        Ok(split_z(&out))
+    /// Tracked and untracked-not-ignored files.
+    pub fn ls_files(&self) -> Result<Files> {
+        let (at, index) = (crate::index::now_ns(), self.index_stat());
+        // `-t` puts a letter before each path: `?` = untracked.
+        let out = self.git(&["ls-files", "-z", "-t", "-co", "--exclude-standard"])?;
+        let of = |keep: &dyn Fn(&[u8]) -> bool| {
+            let recs = out.split(|&b| b == 0).filter(|r| r.len() > 2 && keep(r));
+            sorted(recs.map(|r| String::from_utf8_lossy(&r[2..]).into_owned()).collect())
+        };
+        Ok(Files { paths: of(&|_| true), tracked: list_id(&of(&|r| r[0] != b'?')), index, at })
+    }
+
+    /// Id of the set of tracked paths: `git add -f`, `git rm --cached` change what is listed
+    /// and no directory of the work tree.
+    pub fn tracked(&self) -> Result<String> {
+        Ok(list_id(&split_z(&self.git(&["ls-files", "-z"])?)))
+    }
+
+    fn index_path(&self) -> PathBuf {
+        match std::env::var_os("GIT_INDEX_FILE") {
+            Some(f) => self.root.join(f),
+            None => self.git_dir.join("index"),
+        }
+    }
+
+    /// mtime and size of git's index; -1 without one.
+    pub fn index_stat(&self) -> (i64, i64) {
+        std::fs::metadata(self.index_path()).map_or((-1, -1), |m| (crate::index::mtime_ns(&m), m.len() as i64))
+    }
+
+    /// Files outside the work tree that also say what is ignored and what is converted.
+    pub fn info_files(&self) -> [PathBuf; 2] {
+        ["exclude", "attributes"].map(|f| self.common_dir.join("info").join(f))
+    }
+
+    /// Tracked paths a sparse checkout (or `--skip-worktree`) leaves out of the work tree.
+    pub fn left_out(&self) -> Result<HashSet<String>> {
+        let out = self.git(&["ls-files", "-z", "-t"])?;
+        Ok(out.split(|&b| b == 0).filter_map(|r| r.strip_prefix(b"S ")).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
     }
 
     /// A user-given ref -> commit id. Refs are data, never options.
@@ -253,11 +305,7 @@ impl Repo {
     /// `ls-files -s` only prints the index: it neither stats nor reads a file.
     pub fn seen_clean(&self) -> Result<HashMap<String, Clean>> {
         // Its age is taken first: an index written after this only looks older.
-        let index = match std::env::var_os("GIT_INDEX_FILE") {
-            Some(f) => self.root.join(f),
-            None => self.git_dir.join("index"),
-        };
-        let written = std::fs::metadata(index).map(|m| crate::index::mtime_ns(&m)).unwrap_or(0);
+        let written = self.index_stat().0;
         let mut m = parse_debug(&self.git(&["ls-files", "-s", "-z", "--debug"])?);
         m.retain(|_, c| c.mtime < written);
         Ok(m)
@@ -346,12 +394,15 @@ fn parse_debug(out: &[u8]) -> HashMap<String, Clean> {
         let (sha, stage) = (id.next()?, id.next()?);
         let debug = std::str::from_utf8(debug).ok()?;
         let line = |name: &str| debug.lines().find_map(|l| l.trim_start().strip_prefix(name));
-        let (sec, nsec) = line("mtime: ")?.split_once(':')?;
+        let time = |name: &str| {
+            let (sec, nsec) = line(name)?.split_once(':')?;
+            Some(i64::from(sec.parse::<u32>().ok()?) * 1_000_000_000 + i64::from(nsec.parse::<u32>().ok()?))
+        };
+        let (ctime, mtime) = (time("ctime: ")?, time("mtime: ")?);
         let size: u32 = line("size: ")?.split('\t').next()?.parse().ok()?;
-        let mtime = i64::from(sec.parse::<u32>().ok()?) * 1_000_000_000 + i64::from(nsec.parse::<u32>().ok()?);
         // Size 0 is also how git marks an entry it has to read again.
         (stage == "0" && is_oid(sha) && size > 0).then(|| {
-            (String::from_utf8_lossy(&head[tab + 1..]).into_owned(), Clean { sha: sha.to_string(), mtime, size })
+            (String::from_utf8_lossy(&head[tab + 1..]).into_owned(), Clean { sha: sha.to_string(), mtime, ctime, size })
         })
     };
     let mut m = HashMap::new();
@@ -366,24 +417,48 @@ fn parse_debug(out: &[u8]) -> HashMap<String, Clean> {
 }
 
 pub fn split_z(out: &[u8]) -> Vec<String> {
-    let mut v: Vec<String> =
-        out.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    sorted(out.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
     v.sort_unstable();
     v.dedup();
     v
 }
 
+fn list_id(paths: &[String]) -> String {
+    crate::store::sha1_hex(paths.join("\0").as_bytes())
+}
+
+/// `extensions.objectFormat = sha256` in the repo's config, which is only read.
+fn has_sha256_ids(common_dir: &Path) -> bool {
+    let path = common_dir.join("config");
+    let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= crate::index::MAX_FILE_BYTES);
+    let text = small.then(|| std::fs::read_to_string(&path).ok()).flatten().unwrap_or_default();
+    text.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| {
+        k.trim().eq_ignore_ascii_case("objectformat") && v.trim().trim_matches('"').eq_ignore_ascii_case("sha256")
+    })
+}
+
+/// The hash of a blob of `len` bytes, its header already in.
+fn blob_hash(len: u64, sha256: bool) -> Box<dyn sha2::digest::DynDigest> {
+    use sha2::Digest;
+    let mut h: Box<dyn sha2::digest::DynDigest> =
+        if sha256 { Box::new(sha2::Sha256::new()) } else { Box::new(sha1::Sha1::new()) };
+    h.update(format!("blob {len}\0").as_bytes());
+    h
+}
+
 /// Git blob id of `bytes` as they are, and with CRLF folded to LF when that differs
-/// (what git stores for an `autocrlf` / `eol=crlf` checkout).
-pub fn blob_ids(bytes: &[u8]) -> (String, Option<String>) {
+/// (what git stores for an `autocrlf` / `eol=crlf` checkout). Binary files are not folded.
+pub fn blob_ids(bytes: &[u8], sha256: bool) -> (String, Option<String>) {
     let id = |b: &[u8]| {
-        use sha1::{Digest, Sha1};
-        let mut h = Sha1::new();
-        h.update(format!("blob {}\0", b.len()).as_bytes());
+        let mut h = blob_hash(b.len() as u64, sha256);
         h.update(b);
         crate::store::hex(&h.finalize())
     };
-    let lf = bytes.windows(2).any(|w| w == b"\r\n").then(|| {
+    let binary = bytes[..bytes.len().min(8000)].contains(&0); // as git tells them
+    let lf = (!binary && bytes.windows(2).any(|w| w == b"\r\n")).then(|| {
         let mut v = Vec::with_capacity(bytes.len());
         for (i, &b) in bytes.iter().enumerate() {
             if b != b'\r' || bytes.get(i + 1) != Some(&b'\n') {
@@ -396,10 +471,8 @@ pub fn blob_ids(bytes: &[u8]) -> (String, Option<String>) {
 }
 
 /// Git blob id of a stream of known length, without holding it in memory.
-pub fn blob_id_stream(r: &mut dyn Read, len: u64) -> std::io::Result<String> {
-    use sha1::{Digest, Sha1};
-    let mut h = Sha1::new();
-    h.update(format!("blob {len}\0").as_bytes());
+pub fn blob_id_stream(r: &mut dyn Read, len: u64, sha256: bool) -> std::io::Result<String> {
+    let mut h = blob_hash(len, sha256);
     let mut buf = vec![0u8; 1 << 16];
     loop {
         let n = r.read(&mut buf)?;
@@ -471,7 +544,11 @@ mod tests {
     fn blob_ids_match_git() {
         // `printf 'hello\n' | git hash-object --stdin`
         let lf = "ce013625030ba8dba906f756967f9e9ca394464a".to_string();
-        assert_eq!(blob_ids(b"hello\n"), (lf.clone(), None));
-        assert_eq!(blob_ids(b"hello\r\n").1, Some(lf));
+        assert_eq!(blob_ids(b"hello\n", false), (lf.clone(), None));
+        assert_eq!(blob_ids(b"hello\r\n", false).1, Some(lf));
+        assert_eq!(blob_ids(b"hello\0\r\n", false).1, None, "binary");
+        // The same in a repo made with `--object-format=sha256`.
+        let long = "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4";
+        assert_eq!(blob_ids(b"hello\n", true).0, long);
     }
 }

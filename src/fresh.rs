@@ -4,13 +4,13 @@
 //! Cheap by design, no process spawned when nothing changed: HEAD is read from the git
 //! dir; files are compared by mtime+size (then content sha1 only for those that moved);
 //! new files are noticed through directory mtimes (an entry added or removed changes its
-//! directory's mtime), which triggers a re-listing.
+//! directory's mtime), which triggers a re-listing. So does an edit to what decides which
+//! files are listed: `.gitignore`, `info/exclude`, the set of tracked files.
 
 use crate::error::{Fail, Res};
-use crate::git::Repo;
+use crate::git::{Files, Repo};
 use crate::index::{self, Extractors, Listing, Report};
 use crate::old_index;
-use crate::quick_stat::quick_stat;
 use crate::safe_fs::Root;
 use crate::store::{self, Stamp, Store};
 use rayon::prelude::*;
@@ -69,9 +69,10 @@ pub struct Drift {
     pub changed: Vec<String>,
     /// Files whose stat moved but content did not (stat cache refresh only).
     pub touched: Vec<String>,
-    /// A fresh listing, when directory mtimes said the file set may have changed.
-    pub listing: Option<Vec<String>>,
-    pub dirs_moved: bool,
+    /// A fresh listing, when something said the file set may have changed.
+    pub listing: Option<Files>,
+    /// Git's index was written, but it tracks the same files: what to remember it by.
+    pub git_index: Option<String>,
 }
 
 impl Drift {
@@ -157,23 +158,18 @@ pub fn drift(repo: &Repo, store: &Store, stamp: &Stamp) -> Res<Drift> {
             dirs.push(row?);
         }
     }
-    d.dirs_moved = dirs.is_empty()
-        || dirs.par_iter().any(|(p, m)| {
-            let p = root.join(p);
-            let now = quick_stat(&p).map(|x| x.0).or_else(|| std::fs::metadata(&p).ok().map(|x| index::mtime_ns(&x)));
-            now != Some(*m)
-        });
+    let moved = dirs.is_empty() || dirs.par_iter().any(|(p, m)| index::mtime_of(&root.join(p)) != *m);
     lap("dir stats");
-    if d.dirs_moved {
+    if moved || other_files_tracked(repo, store, &mut d)? {
         let listing = index::discover(repo)?;
         let known: HashSet<String> = {
             let mut st = conn.prepare("SELECT path FROM files UNION ALL SELECT path FROM unmapped")?;
             let rows = st.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<Result<_, _>>()?
         };
-        let now: HashSet<&str> = listing.iter().map(String::as_str).collect();
+        let now: HashSet<&str> = listing.paths.iter().map(String::as_str).collect();
         let already: HashSet<String> = d.changed.iter().cloned().collect();
-        for p in &listing {
+        for p in &listing.paths {
             if !known.contains(p) && crate::model::Lang::from_path(p).is_some() && !already.contains(p) {
                 d.changed.push(p.clone());
             }
@@ -185,11 +181,30 @@ pub fn drift(repo: &Repo, store: &Store, stamp: &Stamp) -> Res<Drift> {
         }
         d.listing = Some(listing);
     }
-    d.changed.extend(crate::configs::changed(&safe, conn, d.listing.as_deref())?);
+    d.changed.extend(crate::configs::changed(&safe, conn, d.listing.as_ref().map(|l| &l.paths[..]))?);
     lap("done");
     d.changed.sort();
     d.changed.dedup();
     Ok(d)
+}
+
+/// `git add -f` and `git rm --cached` change what is listed, and no directory. Git writes its
+/// index for many other reasons, so the tracked paths are compared before listing again.
+fn other_files_tracked(repo: &Repo, store: &Store, d: &mut Drift) -> Res<bool> {
+    let was = store.meta("git_index")?.unwrap_or_default();
+    let (mtime, size) = repo.index_stat();
+    let now = format!("{mtime} {size} ");
+    if was.starts_with(&now) {
+        return Ok(false);
+    }
+    let tracked = repo.tracked()?;
+    if was.rsplit(' ').next() != Some(&tracked) {
+        return Ok(true);
+    }
+    // Written a moment ago, it may be written again without looking different.
+    let settled = index::now_ns() - mtime > 1_000_000_000;
+    d.git_index = settled.then(|| now + &tracked);
+    Ok(false)
 }
 
 fn stale(stamp: Option<&Stamp>, repo: &Repo, d: Option<&Drift>, why: &str) -> Fail {
@@ -207,7 +222,7 @@ fn stale(stamp: Option<&Stamp>, repo: &Repo, d: Option<&Drift>, why: &str) -> Fa
 }
 
 pub fn check_versions(stamp: &Stamp) -> Res<()> {
-    if stamp.schema_version != store::SCHEMA_VERSION || stamp.tool_version != store::TOOL_VERSION {
+    if !stamp.is_current() {
         return Err(Fail::new(
             "rebuild_required",
             3,
@@ -240,39 +255,40 @@ pub fn check_org(stamp: &Stamp, opts: &Opts) -> Res<()> {
     Ok(())
 }
 
-/// Build a new index from scratch at `path`.
-pub fn create(repo: &Repo, path: &std::path::Path, opts: &Opts) -> Res<(Store, Report)> {
-    let mut st = Store::create(path)?;
-    if let Some(org) = &opts.org {
-        store::set_meta(&st.conn, "org_id", org)?;
-    }
-    let rep = index::update(repo, &mut st, Listing::Discover, None, true, opts.extractors)?;
-    Ok((st, rep))
-}
-
 /// The gate: an open, fresh store, or the contract's error.
 pub fn ready(opts: &Opts) -> Res<Ready> {
     let repo = open_repo(opts)?;
     let path = db_path(&repo, opts);
-    if !path.exists() {
-        if opts.no_update {
-            return Err(stale(None, &repo, None, "no index yet"));
+    let none = |repo: &Repo| stale(None, repo, None, "no index yet");
+    let mut store = match path.exists() {
+        true => Store::open(&path)?,
+        false if opts.no_update => return Err(none(&repo)),
+        false => Store::create(&path)?,
+    };
+    if store.is_blank()? {
+        if opts.no_update || store.read_only {
+            return Err(none(&repo));
         }
-        let (store, rep) = create(&repo, &path, opts)?;
-        old_index::sweep(&repo, opts);
-        let stamp = store.stamp()?;
-        return Ok(Ready { repo, store, stamp, fresh: true, updated: Some(rep) });
+        let b = index::Build { org: opts.org.as_deref(), again: false };
+        if let Some(rep) = index::build(&repo, &mut store, &b, opts.extractors)? {
+            old_index::sweep(&repo, opts);
+            let stamp = store.stamp()?;
+            return Ok(Ready { repo, store, stamp, fresh: true, updated: Some(rep) });
+        }
     }
-    let mut store = Store::open(&path)?;
     let stamp = store.stamp()?;
     check_versions(&stamp)?;
     check_org(&stamp, opts)?;
     let d = drift(&repo, &store, &stamp)?;
+    if let Some(line) = d.git_index.as_ref().filter(|_| !store.read_only) {
+        store::set_meta(&store.conn, "git_index", line)?;
+    }
     if d.is_fresh() {
-        if !store.read_only && (!d.touched.is_empty() || d.dirs_moved) {
+        store.proven = !(store.read_only && d.listing.is_some());
+        if !store.read_only && (!d.touched.is_empty() || d.listing.is_some()) {
             // Stat cache refresh only: content is identical, the stamp stays.
             let (listing, look) = d.plan();
-            index::update(&repo, &mut store, listing, Some(&look), false, opts.extractors)?;
+            index::update(&repo, &mut store, listing, Some(&look), opts.extractors)?;
         }
         let stamp = store.stamp()?;
         return Ok(Ready { repo, store, stamp, fresh: true, updated: None });
@@ -282,7 +298,7 @@ pub fn ready(opts: &Opts) -> Res<Ready> {
         return Err(stale(Some(&stamp), &repo, Some(&d), why));
     }
     let (listing, look) = d.plan();
-    let rep = index::update(&repo, &mut store, listing, Some(&look), false, opts.extractors)?;
+    let rep = index::update(&repo, &mut store, listing, Some(&look), opts.extractors)?;
     old_index::sweep(&repo, opts);
     let stamp = store.stamp()?;
     Ok(Ready { repo, store, stamp, fresh: true, updated: Some(rep) })
@@ -296,6 +312,9 @@ pub fn inspect(opts: &Opts) -> Res<(Repo, Store, Stamp, Drift)> {
         return Err(stale(None, &repo, None, "no index yet"));
     }
     let store = Store::open(&path)?;
+    if store.is_blank()? {
+        return Err(stale(None, &repo, None, "no index yet"));
+    }
     let stamp = store.stamp()?;
     check_versions(&stamp)?;
     check_org(&stamp, opts)?;

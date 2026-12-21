@@ -182,3 +182,144 @@ fn status_reports_staleness_without_fixing_it() {
     assert_eq!(v["index"]["fresh"], false);
     assert_eq!(v["unmapped"]["unsupported_extension"], 1);
 }
+
+/// The gate alone must notice each edit: no directory of the work tree moves.
+#[test]
+fn what_decides_the_listing_is_watched() {
+    let names = |r: &TestRepo| -> Vec<String> {
+        let v = r.run(Cmd::Query { text: "gen".into(), limit: 9, kind: Some("function".into()), path_prefix: None }).unwrap();
+        v["results"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect()
+    };
+    let start = |ignore: &str| {
+        let r = repo();
+        r.write(ignore, "gen.py\n");
+        r.write("sub/a.py", "def function other 1 1\n");
+        r.commit("ignore");
+        r.write("gen.py", "def function gen 1 1\n");
+        r.write("sub/gen.py", "def function gen_sub 1 1\n");
+        settle();
+        r
+    };
+    // Rewriting a file in place moves its mtime only.
+    let r = start(".gitignore");
+    assert_eq!(names(&r), Vec::<String>::new());
+    r.write(".gitignore", "other\n");
+    assert_eq!(names(&r).len(), 2);
+    r.write(".gitignore", "gen.py\n");
+    assert_eq!(names(&r), Vec::<String>::new());
+
+    let r = start("sub/.gitignore");
+    assert_eq!(names(&r), ["gen"]);
+    r.write("sub/.gitignore", "other\n");
+    assert_eq!(names(&r).len(), 2);
+
+    // One that git itself ignores still counts.
+    let r = start("sub/.gitignore");
+    r.write("sub/.gitignore", ".gitignore\ngen.py\n");
+    r.git(&["rm", "-q", "--cached", "sub/.gitignore"]);
+    settle();
+    assert_eq!(names(&r), ["gen"]);
+    r.write("sub/.gitignore", ".gitignore\n");
+    assert_eq!(names(&r).len(), 2);
+
+    let r = start(".git/info/exclude");
+    assert_eq!(names(&r), Vec::<String>::new());
+    r.write(".git/info/exclude", "");
+    assert_eq!(names(&r).len(), 2);
+
+    let r = start(".gitignore");
+    assert_eq!(names(&r), Vec::<String>::new());
+    r.git(&["add", "-f", "gen.py"]);
+    assert_eq!(names(&r), ["gen"]);
+    r.git(&["rm", "-q", "--cached", "gen.py"]);
+    assert_eq!(names(&r), Vec::<String>::new());
+}
+
+/// Let clocks move past the files just written, so that their mtimes are not "too recent".
+fn settle() {
+    std::thread::sleep(std::time::Duration::from_millis(30));
+}
+
+#[test]
+fn an_index_git_writes_again_does_not_list_the_repo_every_time() {
+    let r = repo();
+    r.index();
+    r.write("a.py", "def function changed 1 1\n");
+    r.git(&["add", "a.py"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let line = || rusqlite::Connection::open(r.db()).unwrap().query_row("SELECT value FROM meta WHERE key='git_index'", [], |r| r.get::<_, String>(0)).unwrap();
+    let before = line();
+    r.run(query_cmd()).unwrap();
+    let after = line();
+    assert_ne!(before, after, "the index has another stat");
+    assert_eq!(before.rsplit(' ').next(), after.rsplit(' ').next(), "and tracks the same");
+    let m = std::fs::metadata(r.root().join(".git/index")).unwrap();
+    assert!(after.starts_with(&format!("{} {} ", aigraph::index::mtime_ns(&m), m.len())));
+}
+
+/// A file made while the gate lists the repo: the listing may not have it, so its directory
+/// must not be remembered as seen.
+#[test]
+fn a_file_made_during_the_listing_is_found_next_time() {
+    use aigraph::{fresh, index, store::Store};
+    let r = repo();
+    r.index();
+    settle();
+    r.write("one.py", "def function one 1 1\n");
+    let git = aigraph::git::Repo::discover(r.root()).unwrap();
+    let mut st = Store::open(&r.db()).unwrap();
+    let stamp = st.stamp().unwrap();
+    let d = fresh::drift(&git, &st, &stamp).unwrap();
+    r.write("two.py", "def function two 1 1\n");
+    settle();
+    let (listing, look) = d.plan();
+    index::update(&git, &mut st, listing, Some(&look), r.opts().extractors).unwrap();
+    drop(st);
+    assert_eq!(r.context("two").unwrap()["symbol"]["name"], "two");
+}
+
+#[test]
+fn any_file_a_tsconfig_extends_is_watched() {
+    let paths = |to: &str| format!("{{\"compilerOptions\":{{\"paths\":{{\"@/*\":[\"./{to}/*\"]}}}}}}");
+    let callee = |r: &TestRepo| -> String {
+        let v = r.run(Cmd::Context { name: "go".into(), file: None, content: false }).unwrap();
+        v["callees"][0]["symbol"]["file"].as_str().unwrap_or("-").to_string()
+    };
+    for base in ["base.json", "config/base.json", ".nuxt/tsconfig.json"] {
+        let up = if base.contains('/') { "../" } else { "" };
+        let r = TestRepo::new();
+        r.write(".gitignore", ".nuxt\n");
+        r.write("tsconfig.json", &format!("{{\"extends\":\"./{base}\"}}"));
+        r.write("one/lib.ts", "def function save 1 1 exported\n");
+        r.write("two/lib.ts", "def function save 1 1 exported\n");
+        r.write("main.ts", "import save @/lib imported=save\ndef function go 2 9\nref call save 3 from=go\n");
+        if base != "base.json" {
+            r.write(base, &paths(&format!("{up}one")));
+        }
+        r.commit("start");
+        settle();
+        if base == "base.json" {
+            assert_eq!(callee(&r), "-", "it is missing, and that is remembered");
+            r.write(base, &paths("one"));
+        }
+        assert_eq!(callee(&r), "one/lib.ts", "{base}");
+        r.write(base, &paths(&format!("{up}two")));
+        assert_eq!(run_cmd(&no_update(&r), &query_cmd()).unwrap_err().code, "stale", "{base}");
+        assert_eq!(callee(&r), "two/lib.ts", "{base}");
+        r.remove(base);
+        assert_eq!(callee(&r), "-", "{base}");
+    }
+}
+
+#[test]
+fn a_config_too_large_to_be_one_is_not_read() {
+    let r = TestRepo::new();
+    let pad = " ".repeat(aigraph::index::MAX_FILE_BYTES as usize);
+    r.write("tsconfig.json", &format!("{{\"compilerOptions\":{{\"paths\":{{\"@/*\":[\"./one/*\"]}}}}}}{pad}"));
+    r.write("one/lib.ts", "def function save 1 1 exported\n");
+    r.write("other/lib.ts", "def function save 1 1 exported\n");
+    r.write("main.ts", "import save @/lib imported=save\ndef function go 2 9\nref call save 3 from=go\n");
+    r.commit("start");
+    let v = r.run(Cmd::Context { name: "go".into(), file: None, content: false }).unwrap();
+    assert_eq!(v["callees"].as_array().unwrap().len(), 0);
+}
