@@ -6,8 +6,9 @@
 //! - A method is `Type.method` and its first base says whose it is: `impl=super.Type`. In
 //!   `impl Trait for Type` a second base names what it implements: `Trait.method`.
 //! - Receivers: `a.Type.` (with the last dot) is a path, or a value of a type the file tells;
-//!   `self` a method of the enclosing type; `?` a value of unknown type; `!` a macro.
-//! - Paths of imports start at the file's own module, also those inside `mod x { … }`.
+//!   `a.Type.?.` a value that is most likely a `Type`; `self` a method of the enclosing type;
+//!   `?` a value of unknown type; `!` a macro.
+//! - The `level` of an import says which module or function it is written in (`scope_key`).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -19,6 +20,7 @@ use super::common::{
     cap, collapse_ws, collect_errors, end_line, field_ids, first_line, is_capitalized, is_test_path, join_qual,
     kind_table, language, line, parse, skip_reason, Qualnames, MAX_DEPTH, MAX_DISPLAY,
 };
+use super::rust_types::{Known, Ty};
 use crate::model::{Extractor, FileFacts, Lang, SymbolFact, SymbolKind};
 
 pub struct RustExtractor;
@@ -45,9 +47,9 @@ impl Extractor for RustExtractor {
             tb: tables(),
             facts,
             quals: Qualnames::default(),
+            path,
             own: HashSet::new(),
-            fields: HashMap::new(),
-            structs: Vec::new(),
+            known: Known::default(),
             locals: Locals::default(),
             generics: Vec::new(),
             impls: Vec::new(),
@@ -55,9 +57,9 @@ impl Extractor for RustExtractor {
             depth_hit: false,
             cursor: root.walk(),
         };
-        w.survey(root, &[], 0);
-        w.field_types();
-        let top = Scope { sym: None, prefix: String::new(), kind: ScopeKind::Module, owner: None };
+        w.survey(root, "", 0);
+        w.learn();
+        let top = Scope { sym: None, prefix: String::new(), module: "".into(), kind: ScopeKind::Module, owner: None };
         w.items(root, &top, 0);
         w.finish()
     }
@@ -167,28 +169,24 @@ pub(super) enum ScopeKind {
 pub(super) struct Scope {
     pub sym: Option<usize>,
     prefix: String,
+    /// The inline modules around, `a.b`.
+    pub module: Rc<str>,
     kind: ScopeKind,
     /// In `impl Type`: the type.
     pub owner: Option<Rc<Owner>>,
 }
 
 pub(super) struct Owner {
-    pub name: String,
     /// The bases of each method: whose it is, and the trait.
     whose: String,
     of_trait: Option<String>,
 }
 
-/// What the file itself tells about the type of a value.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Ty {
-    Unknown,
-    /// Primitive or of the standard library: no method of it is ours.
-    Std,
-    /// `self`.
-    Own,
-    /// A path as a receiver: `store.Store.`.
-    Path(Rc<str>),
+impl Owner {
+    /// The type, as written after `impl`.
+    pub fn path(&self) -> &str {
+        &self.whose["impl=".len()..]
+    }
 }
 
 /// The names bound by `let`, parameters and patterns, each until its block ends.
@@ -230,12 +228,11 @@ pub(super) struct Walker<'a> {
     pub src: &'a [u8],
     pub tb: &'static Tables,
     pub facts: FileFacts,
+    pub path: &'a str,
     quals: Qualnames,
     /// Names of the prelude that this file defines or imports: here they are ours.
     pub own: HashSet<&'a str>,
-    /// `(struct, field)` -> its type.
-    pub fields: HashMap<(&'a str, &'a str), Ty>,
-    pub structs: Vec<Node<'a>>,
+    pub known: Known<'a>,
     pub locals: Locals<'a>,
     pub generics: Vec<HashMap<&'a str, Ty>>,
     /// `impl Trait for Type`: the qualname `Type` has if it is in this file, and the trait.
@@ -277,14 +274,7 @@ impl<'a> Walker<'a> {
             }
         }
         self.facts.imports.sort_by_key(|i| i.line);
-        // What comes from the standard library is no use of ours.
-        let is_std = |m: &str| matches!(m.trim_start_matches("::").split("::").next(), Some("std" | "core" | "alloc"));
-        let std: HashSet<&str> =
-            self.facts.imports.iter().filter(|i| is_std(&i.module)).map(|i| i.local.as_str()).collect();
-        self.facts.refs.retain(|r| {
-            let head = r.receiver.as_deref().map_or(Some(r.name.as_str()), |v| v.split_once('.').map(|(h, _)| h));
-            !r.name.is_empty() && !head.is_some_and(|h| std.contains(h))
-        });
+        self.drop_std_refs();
         self.facts
     }
 
@@ -380,9 +370,7 @@ impl<'a> Walker<'a> {
             K::Mod => self.module(n, lead, sc, depth),
             K::Impl => self.implementation(n, sc, depth),
             K::MacroDef => self.macro_def(n, lead, sc, depth),
-            // Those of a module were read by `survey`.
-            K::Use if sc.kind != ScopeKind::Module => self.import(n, &[]),
-            K::Use | K::ExternCrate => {}
+            K::Use | K::ExternCrate => self.use_in(n, sc),
             K::InnerAttr => {
                 if sc.sym.is_none() && n.named_child(0).is_some_and(|a| collapse_ws(self.t(a)) == "cfg(test)") {
                     self.facts.is_test = true;
@@ -420,7 +408,8 @@ impl<'a> Walker<'a> {
 
     /// The scope of what is written inside symbol `idx`.
     fn within(&self, idx: usize, kind: ScopeKind, sc: &Scope) -> Scope {
-        Scope { sym: Some(idx), prefix: self.facts.symbols[idx].qualname.clone(), kind, owner: sc.owner.clone() }
+        let prefix = self.facts.symbols[idx].qualname.clone();
+        Scope { sym: Some(idx), prefix, module: sc.module.clone(), kind, owner: sc.owner.clone() }
     }
 
     fn function(&mut self, n: Node<'a>, lead: &Lead, sc: &Scope, depth: u32) {
@@ -432,7 +421,7 @@ impl<'a> Walker<'a> {
         };
         let idx = self.symbol(n, name, kind, lead, sc);
         let here = self.within(idx, ScopeKind::Fn, sc);
-        let (mark, floor) = (self.locals.order.len(), self.locals.floor);
+        let (mark, floor, hidden) = (self.locals.order.len(), self.locals.floor, self.known.hidden());
         self.locals.floor = mark;
         self.push_generics(n);
         if let Some(p) = self.fld(n, f.tparams) {
@@ -453,6 +442,7 @@ impl<'a> Walker<'a> {
         self.generics.pop();
         self.locals.release(mark);
         self.locals.floor = floor;
+        self.known.show(hidden);
     }
 
     fn param(&mut self, p: Node<'a>, sc: &Scope, depth: u32) {
@@ -491,6 +481,9 @@ impl<'a> Walker<'a> {
                 self.visit(t, sc, depth + 1); // `type Item = X;`: a use, not a definition
             }
         } else if let Some(name) = self.fld(n, f.name).map(|x| self.t(x)) {
+            if sc.kind == ScopeKind::Fn {
+                self.known.hide(name);
+            }
             let idx = self.symbol(n, name, kind, lead, sc);
             let mut here = self.within(idx, sc.kind, sc);
             if let Some(b) = self.fld(n, f.bounds).filter(|_| kind == SymbolKind::Interface) {
@@ -534,7 +527,8 @@ impl<'a> Walker<'a> {
         let f = &self.tb.f;
         let (Some(name), Some(body)) = (self.fld(n, f.name).map(|x| self.t(x)), self.fld(n, f.body)) else { return };
         let idx = self.symbol(n, name, SymbolKind::Module, lead, sc);
-        let here = self.within(idx, ScopeKind::Module, sc);
+        let mut here = self.within(idx, ScopeKind::Module, sc);
+        here.module = join_qual(&sc.module, name).into();
         self.items(body, &here, depth + 1);
     }
 
@@ -555,8 +549,9 @@ impl<'a> Walker<'a> {
         let here = Scope {
             sym: sc.sym,
             prefix: join_qual(&sc.prefix, &name),
+            module: sc.module.clone(),
             kind: ScopeKind::Impl,
-            owner: Some(Rc::new(Owner { whose: format!("impl={whole}"), of_trait, name })),
+            owner: Some(Rc::new(Owner { whose: format!("impl={whole}"), of_trait })),
         };
         // Outside any method: the types named here belong to whoever holds the impl.
         for part in [self.fld(n, f.tr), Some(ty)].into_iter().flatten() {

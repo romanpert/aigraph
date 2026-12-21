@@ -561,6 +561,9 @@ impl Ctx {
             if is_module {
                 self.files[file].module_sym = i;
             }
+            if self.files[file].lang == Lang::Rust {
+                self.rust.add_scope(file, id, i);
+            }
             self.syms.push(SymI {
                 id,
                 file,
@@ -621,7 +624,7 @@ impl Ctx {
             im.file = file;
             let i = self.imps.len();
             if self.files[file].lang == Lang::Rust {
-                self.rust.add_import(file, i, &im);
+                self.rust.add_import(self.files[file].module_sym, i, &im);
                 self.imps.push(im);
                 continue;
             }

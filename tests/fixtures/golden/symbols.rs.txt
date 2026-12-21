@@ -30,6 +30,7 @@ sym Function type 103-103 parent=- exported sig="pub fn r#type() {}"
 sym Module tests 105-113 parent=- sig="mod tests {"
 sym Function tests.works 109-112 parent=tests sig="fn works() {"
 import local=fmt module=std imported=fmt level=0 line=2
+import local=* module=super imported=* level=1241179096 line=107
 ref Reference Kind recv=- from=Pair line=14
 ref Reference Kind recv=- from=Kind line=24
 ref Reference Kind recv=- from=Rows line=27

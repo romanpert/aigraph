@@ -8,6 +8,7 @@
 
 use super::rust_tree::Tree;
 use super::*;
+use crate::extract::rust_use::scope_key;
 
 /// Lookups nested in one another: `use` of a `use` of a `use`…
 const MAX_DEPTH: u32 = 40;
@@ -49,6 +50,14 @@ impl Class {
     /// The lists in which a name must be the only one.
     pub(super) const LISTS: [&'static [Class]; 3] = [&[Class::Inherent, Class::Declared], &[Class::Declared], &[Class::Macro]];
 }
+
+/// Kinds of answers kept about a symbol (`Ctx::slot`), and the mark of `Ctx::share_out`.
+const ITEM: usize = 0;
+const SPACE: usize = 1;
+const OWNER: usize = 2;
+const MEMBER: usize = 3;
+const DONE: usize = usize::MAX;
+
 const METHODS: &[Class] = Class::LISTS[0];
 const DECLARED: &[Class] = Class::LISTS[1];
 const MACROS: &[Class] = Class::LISTS[2];
@@ -57,22 +66,40 @@ const MACROS: &[Class] = Class::LISTS[2];
 #[derive(Default)]
 pub(super) struct Rust {
     pub(super) tree: Tree,
-    /// `use` by the name it binds, and globs, per file. Several may bind one name.
+    /// Symbols by file and `scope_key`, and the one each `use` is written in: a module or a
+    /// function.
+    scopes: FxMap<(usize, u32), usize>,
+    homes: FxMap<usize, usize>,
+    /// `use` by the name it binds, and globs, per scope. Several may bind one name.
     binds: FxMap<usize, FxMap<String, Vec<usize>>>,
     stars: FxMap<usize, Vec<usize>>,
     /// By name, two of a class at most: `(class, id, file)`.
     named: FxMap<String, Vec<(Class, i64, usize)>>,
     /// Members of `impl` blocks, as `Type.name`: `(id, file)`.
     owned: FxMap<String, Vec<(i64, usize)>>,
+    /// Held to go through a long list of those, so that threads do not all do it.
+    long: Mutex<()>,
 }
 
 impl Rust {
-    pub(super) fn add_import(&mut self, file: usize, j: usize, im: &ImpI) {
+    pub(super) fn add_scope(&mut self, file: usize, id: i64, sym: usize) {
+        self.scopes.insert((file, scope_key(id)), sym);
+    }
+
+    /// `top`: the module of the file.
+    pub(super) fn add_import(&mut self, top: usize, j: usize, im: &ImpI) {
+        let home = self.scopes.get(&(im.file, im.level)).copied().unwrap_or(top);
+        self.homes.insert(j, home);
         if im.imported.as_deref() == Some("*") {
-            self.stars.entry(file).or_default().push(j);
+            self.stars.entry(home).or_default().push(j);
         } else if !im.local.is_empty() && !is_mod(im) {
-            self.binds.entry(file).or_default().entry(im.local.clone()).or_default().push(j);
+            self.binds.entry(home).or_default().entry(im.local.clone()).or_default().push(j);
         }
+    }
+
+    /// Does a `use` in `scope` bind `name`?
+    fn bound(&self, scope: usize, name: &str) -> bool {
+        self.binds.get(&scope).is_some_and(|b| b.contains_key(name))
     }
 
     pub(super) fn has_name(&self, name: &str) -> bool {
@@ -215,35 +242,32 @@ impl<'a> Search<'a> {
                 return Some((m, false));
             }
         }
-        let file = self.c.syms[scope].file;
-        if self.bound(file, name) {
-            return self.binding(file, name, want).map(|(s, _)| (s, true));
+        if self.c.rust.bound(scope, name) {
+            return self.binding(scope, name, want).map(|(s, _)| (s, true));
         }
-        self.globs(file, name, want)
+        self.globs(scope, name, want).map(|(s, _)| (s, true))
     }
 
-    fn bound(&self, file: usize, name: &str) -> bool {
-        self.c.rust.binds.get(&file).is_some_and(|b| b.contains_key(name))
-    }
-
-    fn binding(&mut self, file: usize, name: &str, want: Want) -> Found {
+    fn binding(&mut self, scope: usize, name: &str, want: Want) -> Found {
         let c = self.c;
-        let all = c.rust.binds.get(&file)?.get(name)?;
+        let all = c.rust.binds.get(&scope)?.get(name)?;
         all.iter().find_map(|&j| {
             let known = if self.resolved { c.imported(j) } else { None };
             match known.map(|r| (r.sym, r.conf)) {
-                Some((None, _)) => None,
+                Some((None, _)) if known.and_then(|r| r.file) != Some(c.imps[j].file) => None,
                 Some((Some(s), conf)) if self.fits(s, want) => Some((s, conf != Conf::Exact)),
                 _ => self.import(j, want),
             }
         })
     }
 
-    fn globs(&mut self, file: usize, name: &'a str, want: Want) -> Found {
-        for &j in self.c.rust.stars.get(&file)? {
+    fn globs(&mut self, scope: usize, name: &'a str, want: Want) -> Found {
+        let c = self.c;
+        for &j in c.rust.stars.get(&scope)? {
             let Some(t) = self.container(j) else { continue };
-            if let Some((s, _)) = self.lookup(t, name, want) {
-                return Some((s, true));
+            if let Some((s, via)) = self.lookup(t, name, want) {
+                // `use super::*` in inline tests is as good as being there.
+                return Some((s, via || c.syms[t].file != c.syms[scope].file));
             }
         }
         None
@@ -269,7 +293,8 @@ impl<'a> Search<'a> {
     fn whole_path(&mut self, j: usize, want: Want) -> Found {
         let c = self.c;
         let im = &c.imps[j];
-        let home = c.module_of(im.file)?;
+        c.module_of(im.file)?;
+        let home = *c.rust.homes.get(&j)?;
         let segs: Vec<&'a str> = im.module.split("::").collect();
         self.path(im.file, home, &segs, want).or_else(|| {
             // Before the 2018 edition, paths of `use` start at the crate.
@@ -348,40 +373,51 @@ impl<'a> Search<'a> {
     /// A name alone, as code of `from` sees it: enclosing scopes, `use`, globs, crates.
     fn first(&mut self, file: usize, from: usize, name: &'a str, want: Want) -> Found {
         let c = self.c;
-        let mut at = Some(from);
-        while let Some(s) = at {
+        let (mut at, mut inside) = (Some(from), true);
+        while let Some(s) = at.filter(|_| inside || want == Want::Macro) {
             // The members of a trait are not in scope inside it.
             if c.syms[s].kind != SymbolKind::Interface {
                 if let Some(d) = self.defined(s, name, want) {
                     return Some((d, false));
                 }
             }
-            if want == Want::Space && c.syms[s].kind == SymbolKind::Module {
+            at = c.syms[s].parent;
+            if !inside {
+                continue;
+            }
+            // Past its module only a macro is seen, by its place in the text.
+            inside = c.syms[s].kind != SymbolKind::Module;
+            if want == Want::Space && !inside {
                 if let Some(m) = self.child(s, name) {
                     return Some((m, false));
                 }
             }
-            at = c.syms[s].parent;
-        }
-        let found = if self.bound(file, name) {
-            self.binding(file, name, want)
-        } else if !self.resolved || self.steps > 0 {
-            self.globs(file, name, want)
-        } else {
-            // The start of a question, asked again and again: kept for the next one.
-            let key = if want == Want::Item { file } else { c.files.len() + file };
-            match c.cache.get(key, name).filter(|_| want != Want::Macro) {
-                Some(hit) => hit.map(|(s, _)| (s, true)),
-                None => {
-                    let hit = Search::new(c, true).answer(|s| s.globs(file, name, want));
-                    if want != Want::Macro {
-                        c.cache.put(key, name, hit.map(|(s, _)| (s, 1)));
-                    }
-                    hit
-                }
+            let bound = c.rust.bound(s, name);
+            let found = if bound { self.binding(s, name, want) } else { self.globs_near(s, name, want) };
+            if found.is_some() {
+                return found;
             }
-        };
-        found.or_else(|| (want == Want::Space).then(|| self.crate_named(file, name))?.map(|m| (m, false)))
+            if bound {
+                break;
+            }
+        }
+        (want == Want::Space).then(|| self.crate_named(file, name))?.map(|m| (m, false))
+    }
+
+    /// `globs`, where code begins to look for a name.
+    fn globs_near(&mut self, scope: usize, name: &'a str, want: Want) -> Found {
+        let c = self.c;
+        if !self.resolved || self.steps > 0 || want == Want::Macro || !c.rust.stars.contains_key(&scope) {
+            return self.globs(scope, name, want);
+        }
+        // The start of a question, asked again and again: kept for the next one.
+        let key = c.slot(scope, if want == Want::Item { ITEM } else { SPACE });
+        if let Some(hit) = c.cache.get(key, name) {
+            return hit.map(|(s, via)| (s, via > 0));
+        }
+        let hit = Search::new(c, true).answer(|s| s.globs(scope, name, want));
+        c.cache.put(key, name, hit.map(|(s, via)| (s, u32::from(via))));
+        hit
     }
 
     /// Ask, and count the work.
@@ -453,6 +489,8 @@ impl Ctx {
                 return res(open(s), None, Conf::Import);
             }
             match [Want::Item, Want::Space, Want::Macro].into_iter().find_map(|w| s.import(j, w)) {
+                // `use super::f` in inline tests: a file does not import itself.
+                Some((sym, _)) if self.syms[sym].file == im.file => res(Some(im.file), None, Conf::Import),
                 Some((sym, via)) => res(Some(self.syms[sym].file), Some(sym), conf(via)),
                 None => res(im.imported.as_ref().and_then(|_| open(s)), None, Conf::Import),
             }
@@ -477,7 +515,8 @@ impl Ctx {
             Some("?") => by_name(METHODS),
             Some("self") if !base => self.own_member(file, from, name).or_else(|| by_name(DECLARED).filter(|_| kind == "call")),
             Some("!") => {
-                let bound = self.rust.binds.get(&file).is_some_and(|b| b.contains_key(name));
+                let up = std::iter::successors(Some(from), |&s| self.syms[s].parent.filter(|_| self.syms[s].kind != SymbolKind::Module));
+                let bound = up.into_iter().any(|s| self.rust.bound(s, name));
                 ask(&|s| s.first(file, from, name, Want::Macro)).or_else(|| by_name(MACROS).filter(|_| !bound))
             }
             Some(path) => {
@@ -485,7 +524,13 @@ impl Ctx {
                     let (at, _) = ask(&|s| s.dotted(file, from, path))?;
                     return ask(&|s| s.lookup(at, name, Want::Macro)).or_else(|| by_name(MACROS));
                 }
-                let (at, via) = ask(&|s| s.dotted(file, from, path.strip_suffix('.').unwrap_or(path)))?;
+                // `Type.?.`: a guess, by name whatever it finds.
+                let (path, sure) = match path.strip_suffix(".?.") {
+                    Some(p) => (p, false),
+                    None => (path.strip_suffix('.').unwrap_or(path), true),
+                };
+                let (at, via) = ask(&|s| s.dotted(file, from, path))?;
+                let via = if sure { via } else { Conf::Name };
                 if self.syms[at].kind == SymbolKind::Module {
                     return ask(&|s| s.lookup(at, name, Want::Item)).map(|(s, c)| (s, c.worst(via)));
                 }
@@ -499,16 +544,47 @@ impl Ctx {
     /// `name` in `impl` blocks of type `t`, or among what its traits give.
     fn type_member(&self, t: usize, name: &str) -> Option<usize> {
         self.know(name)?;
-        let all = self.rust.owned.get(&format!("{}.{name}", self.syms[t].name));
-        let mine = all.into_iter().flatten().filter_map(|&(id, file)| {
-            let s = self.has(file).then(|| self.sym_by_id.get(&id).copied())??;
-            (self.owner_of(s) == Some(t)).then_some(s)
-        });
-        self.best_member(mine.collect()).or_else(|| self.member(t, name))
+        self.share_out(&self.syms[t].name, name);
+        let mine = self.cache.get(self.slot(t, MEMBER), name).flatten();
+        mine.map(|h| h.0).or_else(|| self.member(t, name))
+    }
+
+    /// Work out once, for all the types called `ty`, which member `name` each one has: many
+    /// types may share both names. Also by the text after `impl` in each file, for the types
+    /// that are not ours.
+    fn share_out(&self, ty: &str, name: &str) {
+        let of = format!("{ty}.{name}");
+        let done = || self.cache.get(DONE, &of).is_some();
+        let Some(all) = self.rust.owned.get(&of).filter(|_| !done()) else { return };
+        let _held = (all.len() > 64).then(|| self.rust.long.lock());
+        if done() {
+            return;
+        }
+        let mut whose: FxMap<(usize, String), Vec<usize>> = FxMap::default();
+        for &(id, file) in all {
+            self.work.member.fetch_add(1, Relaxed);
+            let Some(s) = self.has(file).then(|| self.sym_by_id.get(&id).copied()).flatten() else { continue };
+            // (Not `impl Alias`: what a type has must not depend on which name was asked first.)
+            if let Some(t) = self.owner_of(s).filter(|&t| self.syms[t].name == ty) {
+                whose.entry((self.slot(t, MEMBER), name.to_string())).or_default().push(s);
+            }
+            let text = format!("{} {name}", self.syms[s].bases[0]);
+            whose.entry((self.slot(self.files[file].module_sym, MEMBER), text)).or_default().push(s);
+        }
+        for ((slot, key), mine) in whose {
+            self.cache.put(slot, &key, self.best_member(&mine).map(|s| (s, 0)));
+        }
+        self.cache.put(DONE, &of, None);
+    }
+
+    /// Where answers about a symbol are kept: past the keys of `search` (files, twice) and of
+    /// `member` (symbols).
+    fn slot(&self, sym: usize, about: usize) -> usize {
+        2 * self.files.len() + self.syms.len() + 4 * sym + about
     }
 
     /// Of a type's own members of one name: the first that is not of a trait, or the only one.
-    fn best_member(&self, mine: Vec<usize>) -> Option<usize> {
+    fn best_member(&self, mine: &[usize]) -> Option<usize> {
         let place = |s: &usize| (&self.files[self.syms[*s].file].path, self.syms[*s].start);
         let own = mine.iter().filter(|&&s| self.syms[s].bases.len() == 1).min_by_key(|s| place(s));
         own.or(mine.first().filter(|_| mine.len() == 1)).copied()
@@ -518,7 +594,7 @@ impl Ctx {
     fn owner_of(&self, s: usize) -> Option<usize> {
         let sym = &self.syms[s];
         let text = owner_text(sym.bases.first()?)?;
-        let key = 2 * self.files.len() + s;
+        let key = self.slot(s, OWNER);
         if let Some(hit) = self.cache.get(key, "") {
             return hit.map(|h| h.0);
         }
@@ -544,10 +620,9 @@ impl Ctx {
             }
             // `impl Trait for u8`: no type of ours, but the block is.
             self.know(name)?;
-            let all = self.rust.owned.get(&format!("{}.{name}", last_seg(&text["impl=".len()..])));
-            let here = all.into_iter().flatten().filter(|m| m.1 == file).filter_map(|m| self.sym_by_id.get(&m.0).copied());
-            let mine = here.filter(|&s| self.syms[s].bases.first() == Some(text)).collect();
-            break self.best_member(mine).or_else(|| {
+            self.share_out(last_seg(&text["impl=".len()..]), name);
+            let mine = self.cache.get(self.slot(self.files[file].module_sym, MEMBER), &format!("{text} {name}")).flatten();
+            break mine.map(|h| h.0).or_else(|| {
                 let (tr, _) = sym.bases.get(1)?.rsplit_once('.')?;
                 let (tr, _) = Search::new(self, true).answer(|q| q.dotted(file, sym.parent?, tr))?;
                 self.member(tr, name)

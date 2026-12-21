@@ -5,8 +5,9 @@
 use tree_sitter::Node;
 
 use super::common::{is_capitalized, is_const_name, line, MAX_DEPTH};
-use super::rust::{Scope, Ty, Use, Walker, K};
+use super::rust::{Scope, Use, Walker, K};
 use super::rust_noise::{is_primitive, is_std_method, STD_MACROS};
+use super::rust_types::Ty;
 use super::rust_use::MAX_SEGMENTS;
 use crate::model::{RefFact, RefKind};
 
@@ -151,6 +152,7 @@ impl<'a> Walker<'a> {
         let recv = match of {
             Ty::Own => "self".to_string(),
             Ty::Path(p) => p.to_string(),
+            Ty::Guess(p) => format!("{p}?."),
             Ty::Unknown if !is_std_method(name) => "?".to_string(),
             _ => return,
         };
@@ -264,7 +266,7 @@ impl<'a> Walker<'a> {
                 j += 1;
             } else if opens(self, j) {
                 self.path_refs(&segs, Use::Call, false, sc, at);
-                value = self.made_by(&segs);
+                value = self.made_by(&segs, sc);
             } else if segs.len() > 1 || (is_capitalized(last) && last.len() > 1) {
                 self.path_refs(&segs, Use::Value, false, sc, at);
             }

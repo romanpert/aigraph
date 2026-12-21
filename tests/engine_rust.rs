@@ -243,6 +243,7 @@ fn methods_are_found_through_their_type() {
             "src/store.rs:Store reference exact",
             "src/store.rs:Store.new call exact",
             "src/store.rs:Store.save call exact",
+            "src/store.rs:Store.save call name", // of `n`, which `new` of another file gives
         ]
     );
     assert_eq!(
@@ -382,6 +383,164 @@ fn languages_do_not_mix() {
     assert_eq!(from(&r, "app.py:go"), ["app.py:P.both call name"]);
 }
 
+// ---- where a `use` counts --------------------------------------------------
+
+const TWO: &[(&str, &str)] = &[("src/x.rs", "pub fn open() {}\npub fn setup() {}\npub struct R;\nimpl R { pub fn m(&self) {} }\n"), ("src/y.rs", "pub fn open() {}\npub struct R;\nimpl R { pub fn m(&self) {} }\n")];
+
+/// `src/lib.rs` beside `x` and `y`.
+fn beside(lib: &str) -> TestRepo {
+    repo(&[TWO, &[("src/lib.rs", &format!("mod x;\nmod y;\n{lib}"))]].concat())
+}
+
+#[test]
+fn a_use_counts_only_in_the_module_it_is_written_in() {
+    let r = beside(
+        "pub struct R;\nfn setup() {}\nfn top(r: R) { setup(); open(); }\n\
+         mod tests { use crate::x::setup; fn t() { setup(); } }\n\
+         mod u { use crate::x::open; use crate::x::R; fn p(r: R) { open(); r.m(); } }\n\
+         mod w { use crate::y::{open, R}; fn q(r: R) { open(); r.m(); } }\n",
+    );
+    assert_eq!(from(&r, "src/lib.rs:tests.t"), ["src/x.rs:setup call exact"]);
+    assert_eq!(from(&r, "src/lib.rs:u.p"), ["src/x.rs:R reference exact", "src/x.rs:R.m call exact", "src/x.rs:open call exact"]);
+    assert_eq!(from(&r, "src/lib.rs:w.q"), ["src/y.rs:R reference exact", "src/y.rs:R.m call exact", "src/y.rs:open call exact"]);
+    assert_eq!(from(&r, "src/lib.rs:top"), ["src/lib.rs:R reference exact", "src/lib.rs:setup call exact"]);
+}
+
+#[test]
+fn a_use_in_a_function_ends_with_it() {
+    let r = beside(
+        "fn setup() {}\nfn a() { use crate::x::{open, setup}; open(); setup(); }\nfn b() { use crate::y::*; open(); setup(); }\nfn c() { open(); setup(); }\n\
+         struct K;\nimpl K { fn m(&self) { use crate::x::open; open(); } }\nimpl Clone for K { fn m(&self) { use crate::y::open; open(); } }\n\
+         mod deep { pub fn near() {}\n fn d() { use super::x::open; use self::near as n; open(); n(); } }\n",
+    );
+    assert_eq!(from(&r, "src/lib.rs:a"), ["src/x.rs:open call exact", "src/x.rs:setup call exact"]);
+    assert_eq!(from(&r, "src/lib.rs:b"), ["src/lib.rs:setup call exact", "src/y.rs:open call alias"]);
+    assert_eq!(from(&r, "src/lib.rs:c"), ["src/lib.rs:setup call exact"]);
+    // A name from a crate that is not here still hides ours, and an answer kept is the same.
+    let kept = beside("use y::*;\nfn setup() {}\nfn e() { use gone::setup; setup(); open(); }\nfn f() { open(); }\nfn g() { open(); }\n");
+    for f in ["e", "f", "g"] {
+        assert_eq!(from(&kept, &format!("src/lib.rs:{f}")), ["src/y.rs:open call alias"], "{f}");
+    }
+    assert_eq!(from(&r, "src/lib.rs:K.m"), ["src/x.rs:open call exact"]);
+    assert_eq!(from(&r, "src/lib.rs:K.m#2"), ["src/y.rs:open call exact"]);
+    assert_eq!(from(&r, "src/lib.rs:deep.d"), ["src/lib.rs:deep.near call alias", "src/x.rs:open call exact"]);
+}
+
+/// An inline module does not see the names around it unless it says so; macros it does.
+#[test]
+fn names_stop_at_the_edge_of_a_module() {
+    let r = beside(
+        "use y::open;\nmacro_rules! mk { () => {}; }\nfn setup() {}\n\
+         mod bare { use helpers::*; fn t() { setup(); open(); mk!(); } }\n\
+         mod all { use super::*; fn t() { setup(); open(); } mod low { use super::super::setup; fn t() { setup(); open(); } } }\n\
+         pub mod out { pub use crate::x::open; fn t() { use crate::y::R; } }\nfn far() { out::open(); out::R; }\n",
+    );
+    assert_eq!(from(&r, "src/lib.rs:bare.t"), ["src/lib.rs:mk call exact"]);
+    assert_eq!(from(&r, "src/lib.rs:all.t"), ["src/lib.rs:setup call exact", "src/y.rs:open call alias"]);
+    assert_eq!(from(&r, "src/lib.rs:all.low.t"), ["src/lib.rs:setup call exact"]);
+    // From outside, only what the module itself binds.
+    assert_eq!(from(&r, "src/lib.rs:far"), ["src/x.rs:open call alias"]);
+}
+
+/// A name of the standard library is so where it is imported, not in the whole file.
+#[test]
+fn a_std_import_hides_a_name_in_its_scope_only() {
+    let r = beside(
+        "fn a() { use std::mem::open; open(); }\nmod m { use crate::x::open; fn c() { open(); } }\n\
+         mod s { use std::fs::R; fn n(r: R) { R::m(); } fn o() { use crate::x::R; R::m(); } mod t { use crate::y::R; fn p() { R::m(); } } }\n",
+    );
+    assert_eq!(from(&r, "src/lib.rs:a"), [""; 0]);
+    assert_eq!(from(&r, "src/lib.rs:m.c"), ["src/x.rs:open call exact"]);
+    // The `use` of a module is not one of the modules inside it.
+    let own = beside("use std::fs::open;\nfn a() { open(); }\nmod m { use crate::x::*; fn c() { open(); } }\nmod n { use super::*; fn d() { open(); } }\n");
+    assert_eq!([from(&own, "src/lib.rs:a"), from(&own, "src/lib.rs:m.c"), from(&own, "src/lib.rs:n.d")], [vec![], vec!["src/x.rs:open call alias".to_string()], vec![]]);
+    assert_eq!(from(&r, "src/lib.rs:s.n"), [""; 0]);
+    assert_eq!(from(&r, "src/lib.rs:s.o"), ["src/x.rs:R reference exact", "src/x.rs:R.m call exact"]);
+    assert_eq!(from(&r, "src/lib.rs:s.t.p"), ["src/y.rs:R reference exact", "src/y.rs:R.m call exact"]);
+}
+
+/// `use super::f` in inline tests names the file itself: no import of a file by itself.
+#[test]
+fn a_file_does_not_import_itself() {
+    let r = beside("pub fn setup() {}\nmod tests { use super::setup; use super::*; fn t() { setup(); } }\n");
+    let own = graph(&r).into_iter().filter(|l| l.contains(" imports src/lib.rs:")).collect::<Vec<_>>();
+    assert_eq!((own, from(&r, "src/lib.rs:tests.t")), (vec![], vec!["src/lib.rs:setup call exact".to_string()]));
+}
+
+// ---- what a value is -------------------------------------------------------
+
+/// The methods called by `f` of `src/lib.rs`.
+fn calls(r: &TestRepo, f: &str) -> Vec<String> {
+    let name = |e: &String| {
+        let (to, conf) = e.split_once(" call ")?;
+        Some(format!("{} {conf}", to.split_once(':')?.1))
+    };
+    from(r, &format!("src/lib.rs:{f}")).iter().filter_map(name).collect()
+}
+
+#[test]
+fn what_a_function_of_a_type_gives_is_what_it_declares() {
+    let r = repo(&[
+        ("src/reg.rs", "pub struct Far;\nimpl Far { pub fn new() -> Far { Far } pub fn open_at(p: u8) -> Result<Far, E> { x } pub fn builder() -> FarB { FarB } pub fn level(&self) {} pub fn go(&self) {} }\npub struct FarB;\nimpl FarB { pub fn level(&self) {} pub fn go(&self) {} }\n"),
+        ("src/lib.rs", "mod reg;\nuse reg::Far;\npub struct Reg;\npub struct RegB;\nimpl Reg {\n\
+            pub fn names() -> Vec<String> { vec![] }\n pub fn len(&self) {}\n pub fn level(&self) {}\n\
+            pub fn builder() -> RegB { RegB }\n pub fn open(p: u8) -> Result<Self, E> { todo() }\n pub fn maybe() -> Option<RegB> { None }\n\
+            pub fn me() -> Self { Self::builder().level(); Self::names().len(); Self::me().level(); Reg }\n pub fn nothing() {}\n}\n\
+            impl RegB { pub fn level(&self) {} pub fn len(&self) {} }\n\
+            fn std_one() { Reg::names().len(); let v = Reg::names(); v.len(); Reg::nothing().len(); Reg::maybe().len(); }\n\
+            fn other() { Reg::builder().level(); let b = Reg::builder(); b.len(); Reg::maybe().unwrap().len(); }\n\
+            fn same() { Reg::me().level(); let r = Reg::open(1)?; r.len(); }\n\
+            fn far() { Far::new().level(); let f = Far::open_at(1)?; f.go(); }\n\
+            fn far_other() { Far::builder().level(); let b = Far::builder(); b.go(); }\n\
+            impl From<u8> for RegB { fn from(x: u8) -> Self { RegB } }\nmod std_support { impl From<u16> for super::RegB { fn from(x: u16) -> Self { x } } }\nfn twice() { RegB::from(1).len(); }\n\
+            mod low { use super::*; fn t() { Reg::builder().level(); super::Reg::me().len(); } }\n"),
+    ]);
+    assert_eq!(calls(&r, "std_one"), ["Reg.maybe exact", "Reg.names exact", "Reg.nothing exact"]);
+    assert_eq!(calls(&r, "other"), ["Reg.builder exact", "Reg.maybe exact", "RegB.len exact", "RegB.level exact"]);
+    assert_eq!(calls(&r, "same"), ["Reg.len exact", "Reg.level exact", "Reg.me exact", "Reg.open exact"]);
+    assert_eq!(calls(&r, "twice"), ["RegB.len exact"]); // (two `from`: which one is not known)
+    assert_eq!(calls(&r, "Reg.me"), ["Reg.builder exact", "Reg.level exact", "Reg.me exact", "Reg.names exact", "RegB.level exact"]);
+    // Declared in another file: `new` gives its type by convention, of the rest nothing is known.
+    assert_eq!(calls(&r, "far"), ["Far.go name", "Far.level name", "Far.new exact", "Far.open_at exact"]);
+    assert_eq!(calls(&r, "far_other"), ["Far.builder exact"]);
+    assert_eq!(calls(&r, "low.t"), ["Reg.builder exact", "Reg.len exact", "Reg.me exact", "RegB.level exact"]);
+}
+
+/// `**self` is past `Self`: in `impl Tr for &T`, a `T`.
+#[test]
+fn self_taken_apart_twice_is_another_type() {
+    let r = beside("pub trait Tr { fn seen(&self); }\nimpl<T: Tr> Tr for &T { fn seen(&self) { (**self).seen(); } }\nstruct K;\nimpl K { fn one(&self) { (*self).two(); } fn two(&self) {} }\n");
+    assert_eq!(calls(&r, "T.seen"), ["Tr.seen name"]);
+    assert_eq!(calls(&r, "K.one"), ["K.two exact"]);
+}
+
+/// Structs of one name in one file, and one of another file.
+#[test]
+fn a_field_belongs_to_the_struct_of_its_module() {
+    let r = repo(&[
+        ("src/proto.rs", "pub struct Order { pub total: Money }\npub struct Money;\nimpl Money { pub fn cents(&self) {} }\n"),
+        ("src/lib.rs", "mod proto;\npub struct Order { total: Amount, next: Box<Self> }\npub struct Amount;\nimpl Amount { pub fn cents(&self) {} }\nimpl Order { pub fn cents(&self) {} }\n\
+            impl From<proto::Order> for Order { fn from(p: proto::Order) -> Self { p.total.cents(); } }\n\
+            fn mine(o: Order) { o.total.cents(); }\nfn chain(o: Order) { o.next.cents(); }\n\
+            fn local() { use crate::proto::Order; fn f(o: Order) { o.total.cents(); } }\nfn after(o: Order) { o.total.cents(); }\n\
+            mod a { pub struct S { pub v: super::P } pub fn f(s: S) { s.v.go(); } }\n\
+            mod b { pub struct S { pub v: super::Q } pub fn f(s: S) { s.v.go(); } pub fn g(s: super::a::S) { s.v.go(); } }\n\
+            mod c { use super::*; use crate::proto::Order as Far; fn f(o: Order, s: b::S) { o.total.cents(); s.v.go(); } fn g(f: Far) { f.total.cents(); } }\n\
+            pub struct P; impl P { fn go(&self) {} }\npub struct Q; impl Q { fn go(&self) {} }\nfn low(s: a::S) { s.v.go(); }\n"),
+    ]);
+    assert_eq!(calls(&r, "Order.from"), [""; 0]);
+    assert_eq!(calls(&r, "mine"), ["Amount.cents exact"]);
+    assert_eq!(calls(&r, "chain"), ["Order.cents exact"]);
+    assert_eq!(calls(&r, "local.f"), [""; 0]);
+    assert_eq!(calls(&r, "after"), ["Amount.cents exact"]);
+    assert_eq!(calls(&r, "a.f"), ["P.go exact"]);
+    assert_eq!(calls(&r, "b.f"), ["Q.go exact"]);
+    assert_eq!(calls(&r, "b.g"), ["P.go exact"]);
+    assert_eq!(calls(&r, "c.f"), ["Amount.cents exact"]); // `b` is seen through `super::*`: not followed
+    assert_eq!(calls(&r, "c.g"), [""; 0]);
+    assert_eq!(calls(&r, "low"), ["P.go exact"]);
+}
+
 // ---- hostile, and what is not code -----------------------------------------
 
 #[test]
@@ -396,6 +555,52 @@ fn cycles_end() {
     let stars = "pub use crate::m::*;\npub use self::*;\npub use super::*;\n".repeat(300);
     let r = repo(&[("src/lib.rs", "mod m;\nuse m::*;\nfn go() { x7(); nope(); }\n"), ("src/m.rs", &format!("{many}{stars}"))]);
     assert_eq!(from(&r, "src/lib.rs:go"), [""; 0]);
+}
+
+/// Many types of one name, or many members of one type, in one file: the work grows with the
+/// file, not with its square.
+#[test]
+fn many_types_or_members_of_one_name() {
+    let modules = |n: usize| (0..n).map(|i| format!("mod m{i} {{ struct K; impl K {{ fn m(&self) {{}} fn go(&self) {{ self.m(); }} }} }}\n")).collect::<String>();
+    let impls = |n: usize| (0..n).map(|i| format!("impl Tr<{i}> for K {{ fn m(&self) {{ self.m(); }} }}\n")).collect::<String>() + "struct K;\n";
+    let foreign = |n: usize| impls(n).replace("struct K;", "");
+    let steps = |src: String| {
+        let r = repo(&[("src/lib.rs", &src)]);
+        let rep = run(&r, Cmd::Index { full: true });
+        rep["resolve"]["member_steps"].as_u64().unwrap()
+    };
+    for n in [100, 400] {
+        for (what, src) in [("modules", modules(n)), ("impls", impls(n)), ("foreign", foreign(n))] {
+            let got = steps(src);
+            assert!(got >= n as u64 && got <= 4 * n as u64, "{n} {what}: {got} steps");
+        }
+    }
+    let r = repo(&[("src/lib.rs", &modules(3))]);
+    assert_eq!(from(&r, "src/lib.rs:m1.K.go"), ["src/lib.rs:m1.K.m call exact"]);
+}
+
+/// `impl` by another name of the type: what a type has must not depend on what was asked before.
+#[test]
+fn an_answer_does_not_depend_on_the_question_before() {
+    let asks = |a: &str| (0..50).map(|i| format!("fn {a}{i}(l: L) {{ l.q(); }}\n")).collect::<String>();
+    let alias = "struct L;\nmod a { use super::L as K; impl K { fn q(&self) {} } }\nmod b { struct K; impl K { fn q(&self) {} } fn ask(k: K) { k.q(); } }\n";
+    let r = repo(&[("src/lib.rs", &format!("{}{alias}{}", asks("x"), asks("y")))]);
+    let found = edges(&r).iter().filter(|e| e.contains(" call ") && !e.contains(":b.ask")).count();
+    assert!(found == 0 || found == 100, "{found} of 100 the same");
+    assert_eq!(from(&r, "src/lib.rs:b.ask"), ["src/lib.rs:b.K reference exact", "src/lib.rs:b.K.q call exact"]);
+}
+
+/// Answers about types, traits and blocks are kept apart: no two under one key.
+#[test]
+fn answers_kept_do_not_mix() {
+    let one = |i: usize| format!("trait T{i}: B {{}}\nstruct K{i};\nimpl K{i} {{ fn m(&self) {{}} }}\nfn a{i}(t: &dyn T{i}) {{ t.m(); }}\nfn b{i}(k: K{i}) {{ k.m(); }}\n");
+    let r = repo(&[("src/lib.rs", &((0..150).map(one).collect::<String>() + "trait B { fn m(&self); }\n"))]);
+    let all = edges(&r);
+    for i in 0..150 {
+        for want in [format!("src/lib.rs:a{i} -> src/lib.rs:B.m call exact"), format!("src/lib.rs:b{i} -> src/lib.rs:K{i}.m call exact")] {
+            assert!(all.contains(&want), "{want}");
+        }
+    }
 }
 
 /// Edits only `path`, asks, and gives the calls of `src/user.rs:go`.

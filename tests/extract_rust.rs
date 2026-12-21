@@ -119,9 +119,18 @@ fn an_impl_for_something_that_is_not_a_name() {
 
 // ---- imports ---------------------------------------------------------------
 
+/// `level` is a number made from the symbol around the `use`: by its name it can be read.
+fn scopes_by_name(got: &str) -> String {
+    let level = |l: &'_ str| Some(l.split_once(" level=")?.1.split(' ').next()?.to_string()).filter(|l| l != "0");
+    let mut seen: Vec<String> = got.lines().filter_map(level).collect();
+    seen.dedup();
+    assert_eq!(seen.len(), 3, "one number per scope: {seen:?}");
+    seen.iter().zip(["inline", "again", "body"]).fold(got.to_string(), |s, (n, to)| s.replace(&format!("level={n} "), &format!("level={to} ")))
+}
+
 #[test]
 fn imports_good() {
-    let got = out(P, &read("rust/imports.rs"));
+    let got = scopes_by_name(&out(P, &read("rust/imports.rs")));
     let imports: Vec<&str> = got.lines().filter_map(|l| l.strip_prefix("import ")).collect();
     assert_eq!(
         imports,
@@ -150,15 +159,16 @@ fn imports_good() {
             "local=plain module=self::plain imported=- level=0 line=17",
             "local=shown module=self::shown imported=- level=0 line=18 reexport",
             "local=odd module=self::../odd/place.rs imported=- level=0 line=20",
-            // Inside `mod inline`, paths are written again from the file's own module; what is
-            // already in the file (`super::up_one`, `super::*`) needs no import.
-            "local=up_two module=super imported=up_two level=0 line=24",
-            "local=X module=self::inline::own imported=X level=0 line=25",
-            "local=* module=crate::other imported=* level=0 line=27",
+            // Inside `mod inline`, paths are as written; `mod x;` starts at the file's module.
+            "local=up_one module=super imported=up_one level=inline line=23",
+            "local=up_two module=super::super imported=up_two level=inline line=24",
+            "local=X module=self::own imported=X level=inline line=25",
+            "local=* module=super imported=* level=inline line=26",
+            "local=* module=crate::other imported=* level=inline line=27",
             "local=below module=self::inline::below imported=- level=0 line=28",
-            "local=sibling module=self::inline imported=sibling level=0 line=30",
+            "local=sibling module=super imported=sibling level=again line=30",
             "local=lowest module=self::inline::again::lowest imported=- level=0 line=31",
-            "local=Late module=crate::late imported=Late level=0 line=36",
+            "local=Late module=crate::late imported=Late level=body line=36",
         ]
     );
 }
@@ -166,20 +176,22 @@ fn imports_good() {
 #[test]
 fn imports_faults() {
     let src = read("rust/imports.rs");
-    let good = out(P, &src);
-    let at = |s: &str| format!("import local=up_two module={s} imported=up_two level=0 line=24");
-    // Constant: one `super` more climbs out of the file.
-    assert_moved(&good, &out(P, &plant(&src, "super::super::up_two", "super::super::super::up_two")), &at("super"), &at("super::super"));
+    let good = scopes_by_name(&out(P, &src));
+    let bad = |from: &str, to: &str| scopes_by_name(&out(P, &plant(&src, from, to)));
+    let at = |s: &str| format!("import local=up_two module=super::super imported=up_two level={s}");
+    // Constant: one line more, and only the line moves: not the scope.
+    assert_moved(&good, &bad("mod inline {\n", "mod inline {\n\n"), &at("inline line=24"), &at("inline line=25"));
     // Swap: name and alias.
     assert_moved(
         &good,
-        &out(P, &plant(&src, "SymbolKind as Kind", "Kind as SymbolKind")),
+        &bad("SymbolKind as Kind", "Kind as SymbolKind"),
         "import local=Kind module=crate::model imported=SymbolKind level=0 line=2",
         "import local=SymbolKind module=crate::model imported=Kind level=0 line=2",
     );
-    // Boundary: one step up from `mod inline` is the file itself, `self`, not `super`.
-    let bad = out(P, &plant(&src, "use super::super::up_two;", "use super::up_two as renamed;"));
-    assert_moved(&good, &bad, &at("super"), "import local=renamed module=self imported=up_two level=0 line=24");
+    // Boundary: the first line inside the next module down.
+    let bad = plant(&src, "    use super::super::up_two;\n", "");
+    let bad = scopes_by_name(&out(P, &plant(&bad, "    mod again {\n", "    mod again {\n        use super::super::up_two;\n")));
+    assert_moved(&good, &bad, &at("inline line=24"), &at("again line=29"));
 }
 
 // ---- refs ------------------------------------------------------------------
@@ -208,7 +220,7 @@ fn receivers_say_what_is_known() {
             "Call Store. new",
             "Reference Store",
             "Call Store. open",
-            "Call Store. save",  // let made = Store::open()?
+            "Call Store.?. save", // let made = Store::open()?, most likely a Store
             "Reference Store",
             "Call unknown",
             "Call Store. save",  // let written: Store
@@ -322,7 +334,7 @@ fn refs_faults() {
 #[test]
 fn a_path_with_type_arguments_inside_a_macro() {
     let src = "fn f() { assert!(Store::<u8, Vec<Row>>::new(1).fill(), <Xa as Ya>::make(2), run::<u8>(3)); }\n";
-    let want = ["Call Store. new", "Reference Row", "Call Store. fill", "Reference Xa", "Reference Ya", "Call run"];
+    let want = ["Call Store. new", "Reference Row", "Call Store.?. fill", "Reference Xa", "Reference Ya", "Call run"];
     let got = refs(src, "f");
     for w in want {
         assert!(got.iter().any(|g| g == w), "missing {w:?} in {got:?}");

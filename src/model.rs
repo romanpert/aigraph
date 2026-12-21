@@ -95,7 +95,8 @@ pub struct ImportFact {
     pub local: String,
     pub module: String,
     pub imported: Option<String>,
-    /// Python relative level (`from ..x import y` = 2); 0 for absolute and for TS.
+    /// Python relative level (`from ..x import y` = 2); 0 for absolute and for TS. In Rust, the
+    /// module or function it is written in (`extract::rust_use::scope_key`).
     pub level: u32,
     pub line: u32,
     /// Re-export (`export { x } from "./y"`, `from .y import x` inside `__init__.py`

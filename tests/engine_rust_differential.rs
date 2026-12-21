@@ -57,6 +57,19 @@ impl Gen {
     fn method(&mut self) -> String {
         self.name(&["m", "p", "q"])
     }
+    /// Who may see an item.
+    fn vis(&mut self) -> &'static str {
+        self.r.pick(&["pub ", "pub(crate) ", "", "pub "])
+    }
+    /// What a function gives.
+    fn ret(&mut self) -> String {
+        match self.r.below(5) {
+            0 | 1 => "-> Self".into(),
+            2 => format!("-> {}", self.a_type()),
+            3 => format!("-> Option<{}>", self.a_type()),
+            _ => String::new(),
+        }
+    }
     fn module(&mut self) -> &'static str {
         self.r.pick(&[
             "crate", "crate::a", "crate::a::b", "crate::c", "crate::c::d", "super", "self", "a", "b", "inner", "crate::inner",
@@ -77,7 +90,9 @@ impl Gen {
     }
 
     fn statement(&mut self) -> String {
-        match self.r.below(12) {
+        match self.r.below(14) {
+            12 => { let (f, m) = (self.func(), self.module()); format!("use {m}::{f}; {f}();") }
+            13 => format!("{}::{}().{}();", self.a_type(), self.r.pick(&["new", "new", "m", "p"]), self.method()),
             0 | 1 => { let f = self.func(); format!("{}();", self.path(f)) }
             2 => format!("{}::{}();", self.a_type(), self.method()),
             3 | 4 => format!("x.{}();", self.method()),
@@ -95,17 +110,18 @@ impl Gen {
 
     fn item(&mut self, nested: bool) -> String {
         match self.r.below(if nested { 13 } else { 19 }) {
-            0 | 1 => format!("pub fn {}(x: &{}) {{ {} }}", self.func(), self.a_type(), self.body()),
-            2 => format!("pub struct {} {{ v: {} }}", self.ty(), self.a_type()),
-            3 => format!("pub enum {} {{ Var, Other({}) }}", self.ty(), self.a_type()),
-            4 | 5 => format!("impl {} {{ pub fn {}(&self, x: {}) {{ {} }} }}", self.a_type(), self.method(), self.a_type(), self.body()),
+            0 | 1 => format!("{}fn {}(x: &{}) {{ {} }}", self.vis(), self.func(), self.a_type(), self.body()),
+            2 => format!("{}struct {} {{ v: {} }}", self.vis(), self.ty(), self.a_type()),
+            3 => format!("{}enum {} {{ Var, Other({}) }}", self.vis(), self.ty(), self.a_type()),
+            4 if self.r.one_in(2) => format!("impl {} {{ {}fn {}() {} {{ {} }} }}", self.a_type(), self.vis(), self.r.pick(&["new", "m", "p"]), self.ret(), self.body()),
+            4 | 5 => format!("impl {} {{ {}fn {}(&self, x: {}) {{ {} }} }}", self.a_type(), self.vis(), self.method(), self.a_type(), self.body()),
             6 | 7 => {
                 let tr = self.tr();
                 format!("impl {} for {} {{ fn {}(&self) {{ {} }} }}", self.path(tr), self.a_type(), self.method(), self.body())
             }
             8 => {
                 let up = if self.r.one_in(2) { format!(": {}", self.a_type()) } else { String::new() };
-                format!("pub trait {}{up} {{ fn {}(&self); fn {}(&self) {{ {} }} }}", self.tr(), self.method(), self.method(), self.body())
+                format!("{}trait {}{up} {{ fn {}(&self); fn {}(&self) {{ {} }} }}", self.vis(), self.tr(), self.method(), self.method(), self.body())
             }
             9 => format!("macro_rules! {} {{ () => {{ {}() }}; }}", self.r.pick(&["mk", "mk1"]), self.func()),
             10 | 11 => {
@@ -121,7 +137,10 @@ impl Gen {
                     _ => format!("use {};", self.module()),
                 }
             }
-            13 | 14 => format!("mod {} {{ use super::*; {} {} }}", self.r.pick(&["inner", "tests", "a"]), self.item(true), self.item(true)),
+            13 | 14 => {
+                let first = self.r.pick(&["use super::*;", "use super::*;", "use super::{f, K};", ""]);
+                format!("{}mod {} {{ {first} {} {} }}", self.vis(), self.r.pick(&["inner", "tests", "a"]), self.item(true), self.item(true))
+            }
             15 | 16 => format!("pub mod {};", self.r.pick(&["a", "b", "c", "d"])),
             17 => format!("#[path = \"{}\"] mod {};", self.r.pick(&["c/d.rs", "b.rs", "../a.rs", "a/b.rs"]), self.r.pick(&["a", "z"])),
             _ => format!("pub type {} = {};", self.ty(), self.a_type()),
@@ -158,7 +177,16 @@ impl Gen {
 
     fn edit(&mut self, path: &str, lines: &mut Vec<String>) -> &'static str {
         let at = self.r.below(lines.len() + 1);
-        match self.r.below(7) {
+        match self.r.below(9) {
+            7 | 8 => {
+                let fns: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].contains("fn ")).collect();
+                if fns.is_empty() {
+                    return "nothing";
+                }
+                let l = &mut lines[fns[self.r.below(fns.len())]];
+                *l = if l.contains("pub fn ") { l.replacen("pub fn ", "fn ", 1) } else { l.replacen("fn ", "pub fn ", 1) };
+                "show or hide"
+            }
             0 => {
                 lines.insert(at, "\n".into());
                 "pad"
@@ -330,6 +358,42 @@ fn a_type_seen_through_a_glob_is_another_now() {
         ("src/pass.rs", "pub use crate::x::K;\n"),
         ("src/more.rs", "pub trait Tr { fn given(&self) {} }\npub trait Us { fn given(&self) {} }\n"),
         ("src/user.rs", "use crate::pass::*;\nfn go(k: &K) { k.given(); }\n"),
+    ];
+    same_after(&files, "src/pass.rs", "pub use crate::y::K;\n");
+}
+
+/// A value of unknown type goes to the only method of a name it can call, and what it can call
+/// depends on `pub`.
+#[test]
+fn a_method_becomes_public_or_private() {
+    let files = |k: &'static str| {
+        [("src/lib.rs", "mod a;\nmod b;\n"), ("src/a.rs", k), ("src/b.rs", "fn go() { y().zap(); }\nfn y() {}\n")]
+    };
+    let private = "pub struct K;\nimpl K { fn zap(&self) {} }\n";
+    for public in ["pub struct K;\nimpl K { pub fn zap(&self) {} }\n", "pub struct K;\nimpl K { pub(crate) fn zap(&self) {} }\n"] {
+        same_after(&files(private), "src/a.rs", public);
+        same_after(&files(public), "src/a.rs", private);
+    }
+}
+
+/// A `use` that moves from one scope of a file to another.
+#[test]
+fn a_use_moves_to_another_scope() {
+    let file = |u: &str, w: &str| format!("mod u {{ {u} fn p() {{ open(); }} }}\nmod w {{ {w} fn q() {{ open(); }} }}\n");
+    let (here, there) = (file("use crate::y::open;", ""), file("", "use crate::y::open;"));
+    let files = [LIB, ("src/y.rs", "pub fn open() {}\n"), ("src/user.rs", here.as_str())];
+    same_after(&files, "src/user.rs", &there);
+}
+
+/// What `use super::*` shows inside a file comes from another one.
+#[test]
+fn an_inline_module_sees_an_import_change() {
+    let files = [
+        LIB,
+        Y,
+        ("src/x.rs", "pub struct K;\nimpl K { pub fn m(&self) {} }\n"),
+        ("src/pass.rs", "pub use crate::x::K;\n"),
+        ("src/user.rs", "use crate::pass::K;\nmod tests { use super::*; fn go(k: K) { k.m(); } }\nmod one { use super::K; fn go(k: K) { k.m(); } }\n"),
     ];
     same_after(&files, "src/pass.rs", "pub use crate::y::K;\n");
 }
