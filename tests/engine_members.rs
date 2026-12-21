@@ -145,3 +145,15 @@ fn a_method_of_an_object_does_not_see_its_sibling_keys_as_names() {
     assert!(g.iter().any(|e| e.starts_with("src/k.ts:K.inner call src/k.ts:K.inner.h exact")), "{g:#?}");
     assert!(!g.iter().any(|e| e.contains("call src/k.ts:K.") && !e.contains("K.inner.h")), "{g:#?}");
 }
+
+#[test]
+fn a_key_of_an_object_is_not_what_a_bare_name_guess_finds() {
+    let files = [
+        ("src/a.ts", "export const percent = { format(n) { return n; } };\n"),
+        ("src/b.ts", "export function f(n) { return new Intl.NumberFormat('es').format(n); }\n"),
+    ];
+    assert!(real(&files, "format", "src/a.ts").is_empty());
+    // through its object it is found
+    let files = [files[0], ("src/b.ts", "import { percent } from './a';\nexport function f(n) { return percent.format(n); }\n")];
+    assert_eq!(real(&files, "format", "src/a.ts"), ["f:call:exact"]);
+}

@@ -336,12 +336,15 @@ impl Ctx {
     fn load_name(&mut self, tx: &Transaction, name: String) -> Result<()> {
         let mut all: Vec<(SymbolKind, i64, usize)> = Vec::new();
         {
-            let mut st = tx.prepare_cached("SELECT id, file_id, kind, parent_id FROM symbols WHERE name = ?1")?;
+            let mut st = tx.prepare_cached(
+                "SELECT id, file_id, kind, parent_id, (SELECT kind FROM symbols p WHERE p.id = symbols.parent_id) FROM symbols WHERE name = ?1",
+            )?;
             let mut rows = st.query([&name])?;
             while let Some(r) = rows.next()? {
                 let kind = kind_from_str(&r.get::<_, String>(2)?).unwrap_or(SymbolKind::Variable);
                 let is_module = kind == SymbolKind::Module && r.get::<_, Option<i64>>(3)?.is_none();
-                if is_module || all.iter().filter(|s| s.0 == kind).count() == 2 {
+                let object_key = kind == SymbolKind::Method && r.get::<_, Option<String>>(4)?.as_deref() == Some("variable");
+                if is_module || object_key || all.iter().filter(|s| s.0 == kind).count() == 2 {
                     continue;
                 }
                 if let Some(&file) = self.file_by_id.get(&r.get(1)?) {
@@ -727,9 +730,12 @@ impl Sight {
     fn new(tx: &Transaction, edited: &[(i64, Iface, Iface)], heirs: FxSet<i64>) -> Result<Sight> {
         let mut s = Sight { old: FxMap::default(), new: FxSet::default(), stars: FxSet::default(), heirs, roots: FxMap::default() };
         for (_, old, new) in edited {
+            let vars: FxSet<i64> = old.syms.iter().filter(|y| y.kind == "variable").map(|y| y.id).collect();
             for y in &old.syms {
                 let kind = kind_from_str(&y.kind).unwrap_or(SymbolKind::Variable);
-                if kind != SymbolKind::Module {
+                // Keys of object literals are not found by name (see `Ctx::is_object_key`).
+                let key = kind == SymbolKind::Method && y.parent.is_some_and(|p| vars.contains(&p));
+                if kind != SymbolKind::Module && !key {
                     s.old.entry(y.name.clone()).or_default().push((y.id, kind));
                 }
             }
@@ -744,7 +750,10 @@ impl Sight {
 
     /// Is the symbol a bare `name` falls back to another one now (or none, or one at last)?
     fn unique_changed(&self, tx: &Transaction, name: &str) -> Result<bool> {
-        let mut st = tx.prepare_cached("SELECT id, kind FROM symbols WHERE name = ?1")?;
+        let mut st = tx.prepare_cached(
+            "SELECT id, kind FROM symbols WHERE name = ?1
+               AND NOT (kind = 'method' AND (SELECT kind FROM symbols p WHERE p.id = symbols.parent_id) = 'variable')",
+        )?;
         let rows = st.query_map([name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut now = Vec::new();
         for row in rows {

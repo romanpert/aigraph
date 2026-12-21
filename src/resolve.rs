@@ -510,7 +510,7 @@ impl Ctx {
         c.read_symbols(conn, "", &[])?;
         c.read_imports(conn, "", &[])?;
         for i in 0..c.syms.len() {
-            if !c.syms[i].is_module {
+            if !c.syms[i].is_module && !c.is_object_key(i) {
                 // Two of a kind already mean "not unique": keep the list short.
                 let v = c.by_name.entry(c.syms[i].name.clone()).or_default();
                 if v.iter().filter(|&&s| c.syms[s].kind == c.syms[i].kind).count() < 2 {
@@ -1233,6 +1233,12 @@ impl Ctx {
                     !pre.is_empty() && module.starts_with(pre)
                 })
             })
+    }
+
+    /// A function at a key of an object literal: found through its object, never by its name
+    /// alone (`format`, `get`, `threads` are keys of a hundred objects).
+    fn is_object_key(&self, i: usize) -> bool {
+        self.syms[i].kind == SymbolKind::Method && self.syms[i].parent.is_some_and(|p| self.syms[p].kind == SymbolKind::Variable)
     }
 
     /// Rule 2 for one ref.

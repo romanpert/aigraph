@@ -82,7 +82,7 @@ fn fact(r: &mut Rng, path: &str, rare: bool) -> String {
 
 fn common(r: &mut Rng, path: &str) -> String {
     let py = path.ends_with(".py");
-    match r.below(18) {
+    match r.below(20) {
         0 | 1 => {
             let bases = match r.below(4) {
                 0 => String::new(),
@@ -121,6 +121,9 @@ fn common(r: &mut Rng, path: &str) -> String {
         // Enum reads: what is read is an enum by its kind or by its base.
         16 => format!("ref member {} #{}{}", r.pick(CLASSES), r.pick(&["", "", " recv=a", " recv=x", " recv=pkg.a", " recv=a.K"]), from(r)),
         17 => format!("def enum {} # #{}", r.pick(CLASSES), if r.one_in(2) { " exported" } else { "" }),
+        // A key of an object literal: found through its object, not by its name.
+        18 => format!("def variable {} # #", r.pick(&["O", "P"])),
+        19 => format!("def method {}.{} # #", r.pick(&["O", "P"]), r.pick(FUNCS)),
         _ => format!("ref reference {} # recv={}", r.pick(&["K", "L", "f"]), r.pick(RECEIVERS)),
     }
 }
@@ -151,6 +154,7 @@ fn text(lines: &[Line]) -> String {
 /// Symbols before what names them: the fake extractor finds a parent among those already read.
 fn order(lines: &mut [Line]) {
     let rank = |l: &Line| match l {
+        Line::Fact(f) if f.starts_with("def variable") => 0,
         Line::Fact(f) if f.starts_with("def class") && !f.contains('.') => 0,
         Line::Fact(f) if f.starts_with("def class") && !f.split(' ').nth(2).unwrap().contains('.') => 0,
         Line::Fact(f) if f.starts_with("def") => 1,
@@ -169,7 +173,7 @@ fn edit(r: &mut Rng, path: &str, lines: &mut Vec<Line>, rare: bool) -> &'static 
         }
         2 | 3 => {
             let f = fact(r, path, rare);
-            let i = if f.starts_with("def class") { 0 } else { lines.len() };
+            let i = if f.starts_with("def class") || f.starts_with("def variable") { 0 } else { lines.len() };
             lines.insert(i, Line::Fact(f));
             "add"
         }
@@ -390,4 +394,12 @@ fn an_enum_that_moves_between_files_is_followed_by_the_reads_of_its_members() {
     let pass = |m: &str| format!("import Color {m} imported=Color line=1\n");
     let enum_ = "def class Color 1 9 bases=Enum exported\n";
     same_after(&[("a.py", enum_), ("b.py", enum_), ("c.py", &pass("a")), ("d.py", &user.replace("import Color a", "import Color c"))], &[("c.py", &pass("b")), ("c.py", &pass("a"))]);
+}
+
+#[test]
+fn a_key_of_an_object_does_not_make_a_method_name_ambiguous() {
+    let user = "def function u 2 9\nref call g 3 from=u recv=x\n";
+    let holder = |kind: &str| format!("def {kind} P 1 9\ndef method P.g 2 3\n");
+    let files = [("a.py", "def class K 1 9\ndef method K.g 2 3\n"), ("d.py", user), ("p.py", &*holder("class"))];
+    same_after(&files, &[("p.py", &holder("variable")), ("p.py", &holder("class"))]);
 }

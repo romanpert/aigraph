@@ -38,6 +38,21 @@ fn is_function(kind: &str) -> bool {
     matches!(kind, "arrow_function" | "function_expression" | "function" | "generator_function")
 }
 
+/// Is `n` code of the module itself, not inside a function (a test callback, a handler)?
+fn top_level(n: Node<'_>) -> bool {
+    let mut node = n;
+    while let Some(p) = node.parent() {
+        match p.kind() {
+            "program" => return true,
+            "lexical_declaration" | "variable_declaration" | "variable_declarator" | "export_statement" | "expression_statement"
+            | "call_expression" | "new_expression" | "arguments" => node = p,
+            k if is_wrap(k) => node = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn unwrap(mut n: Node<'_>) -> Node<'_> {
     while is_wrap(n.kind()) {
         match n.named_child(0) {
@@ -72,7 +87,8 @@ impl<'a> Walker<'a> {
             match p.kind() {
                 k if is_wrap(k) => node = p,
                 "variable_declarator" => {
-                    return (p.child_by_field_id(f.value)?.id() == node.id()).then_some((Owner::Var, n));
+                    let value = p.child_by_field_id(f.value)?.id() == node.id();
+                    return (value && top_level(p)).then_some((Owner::Var, n));
                 }
                 "export_statement" => return Some((Owner::Default, p)),
                 "arrow_function" if p.child_by_field_id(f.body).is_some_and(|b| b.id() == node.id()) => node = p,
@@ -92,6 +108,9 @@ impl<'a> Walker<'a> {
             }
             c = p;
         };
+        if !top_level(call) {
+            return None;
+        }
         match up.kind() {
             "variable_declarator" => Some((Owner::Var, n)),
             "export_statement" => Some((Owner::Default, up)),
@@ -112,7 +131,7 @@ impl<'a> Walker<'a> {
                 return Some(i);
             }
             Owner::Default => ("default".to_string(), true),
-            Owner::Call(name) if sc.kind != ScopeKind::Function && !self.facts.is_test => (name, false),
+            Owner::Call(name) if !self.facts.is_test => (name, false),
             _ => return None,
         };
         let at = self.scope_at(sc);

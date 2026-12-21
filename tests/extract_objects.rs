@@ -107,6 +107,11 @@ fn objects_in_calls_inside_functions_and_tests_stay_quiet() {
     has(&out(TS, "register({ a() {} });\n"), "sym Method register().a 1-1 parent=register() sig=\"a() {}\"");
     let o = out(TS, "function f() { const h = { a() {} }; }\n");
     lacks(&o, "Method");
+    // a local inside a callback at module level is not module code
+    lacks(&out(TS, "it('x', () => { const r = rig({ a: () => 1 }); const o = { b() {} }; });\n"), "Method");
+    lacks(&out(TS, "export const f = () => { const o = { b() {} }; };\n"), "Method");
+    lacks(&out(TS, "describe('x', () => { register({ a() {} }); });\n"), "Method");
+    lacks(&out(TS, "export const s = [create(() => ({ inc() {} }))];\n"), "Method");
 }
 
 #[test]
@@ -231,7 +236,7 @@ fn fault_swapped_call_argument_owner() {
     // a call that is the variable's value names its members after the variable, not the callee
     let src = "export const s = create(() => ({ inc() {} }));\n";
     has(&out(TS, src), "sym Method s.inc 1-1 parent=s exported sig=\"inc() {}\"");
-    let bad = plant(src, "= create(", "= [create(").replace(");\n", ")];\n");
+    let bad = plant(src, "= create(", "= wrap(create(").replace(");\n", "));\n");
     has(&out(TS, &bad), "sym Method s.create().inc 1-1 parent=s.create() sig=\"inc() {}\"");
 }
 
