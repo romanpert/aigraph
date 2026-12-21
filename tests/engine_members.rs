@@ -166,3 +166,25 @@ fn a_property_called_default_is_not_the_default_exported_object() {
     ];
     assert!(real(&files, "(default)", "src/a.ts").is_empty());
 }
+
+#[test]
+fn a_local_of_the_same_name_is_not_the_object() {
+    let api = "export const logger = {\n  info(x) { return x; },\n};\n";
+    let used = |code: &str| {
+        let text = format!("import {{ logger }} from \"./api\";\n{code}\n");
+        !real(&[("web/api.ts", api), ("web/use.ts", &text)], "logger.info", "web/api.ts").is_empty()
+    };
+    assert!(used("export function go(other) { return logger.info(1); }"));
+    for shadow in [
+        "export function go(logger) { return logger.info(1); }",
+        "export function go({ logger }) { return logger.info(1); }",
+        "export function go() { const logger = make(); return logger.info(1); }",
+        "export function go() { const [logger] = make(); return logger.info(1); }",
+        "export const go = (logger) => logger.info(1);",
+        "export const go = (logger) => () => logger.info(1);",
+        "export function go(logger) { return logger[0].info(1); }",
+    ] {
+        assert!(!used(shadow), "{shadow}");
+    }
+    assert!(used("export const a = (logger) => 1;\nexport const go = () => logger.info(1);"), "out of its scope");
+}

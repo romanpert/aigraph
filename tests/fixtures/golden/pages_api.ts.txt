@@ -5,8 +5,8 @@ import local=NextApiResponse module=next imported=NextApiResponse level=0 line=1
 import local=withAuth module=../../../lib/auth imported=withAuth level=0 line=2
 ref Reference NextApiRequest recv=- from=handler line=4
 ref Reference NextApiResponse recv=- from=handler line=4
-ref Call end recv=res.status() from=handler line=9
-ref Call status recv=res from=handler line=9
+ref Call end recv=?.status() from=handler line=9
+ref Call status recv=? from=handler line=9
 ref Call withAuth recv=- from=- line=15
 ref Reference handler recv=- from=- line=15
 route Serve ANY /api/users/{id} router=- prefix=- from=handler line=15

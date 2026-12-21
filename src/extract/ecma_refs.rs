@@ -59,7 +59,7 @@ impl<'a> Walker<'a> {
         if let Some((name, recv)) = f.and_then(|f| self.name_recv(f)) {
             let routed = self.http_call(n, &name, recv.as_deref(), args, from);
             if !routed && self.keep_call(&name, recv.as_deref()) {
-                self.push_ref(from, RefKind::Call, name, recv, line(n));
+                self.push_ref(from, RefKind::Call, name, recv.map(|r| self.hide_local(r)), line(n));
             }
         }
         if let Some(a) = args {
@@ -106,6 +106,13 @@ impl<'a> Walker<'a> {
         if let Some(ta) = n.child_by_field_id(self.tb.f.type_arguments) {
             self.visit(ta, sc, depth + 1);
         }
+    }
+
+    /// `logger.info()` where `logger` is a parameter: a value nobody knows, not the `logger`
+    /// of the module. Written `?.info()`, it can only be found by a name that is unique.
+    fn hide_local(&self, recv: String) -> String {
+        let root = recv.find(['.', '(', '[']).unwrap_or(recv.len());
+        if self.is_local(&recv[..root]) { format!("?{}", &recv[root..]) } else { recv }
     }
 
     pub(super) fn keep_call(&self, name: &str, recv: Option<&str>) -> bool {
