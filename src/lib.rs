@@ -9,6 +9,7 @@ pub mod index;
 pub mod mcp;
 pub mod model;
 pub mod mounts;
+pub mod old_index;
 pub mod paths;
 pub mod query;
 pub mod quick_stat;

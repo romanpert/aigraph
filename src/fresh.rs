@@ -9,6 +9,7 @@
 use crate::error::{Fail, Res};
 use crate::git::Repo;
 use crate::index::{self, Extractors, Listing, Report};
+use crate::old_index;
 use crate::quick_stat::quick_stat;
 use crate::safe_fs::Root;
 use crate::store::{self, Stamp, Store};
@@ -40,17 +41,19 @@ impl Ready {
     }
 }
 
+/// The index named by `--db` or `AIGRAPH_DB`.
+pub fn custom_db(opts: &Opts) -> Option<PathBuf> {
+    opts.db.clone().or_else(|| std::env::var("AIGRAPH_DB").ok().filter(|p| !p.is_empty()).map(PathBuf::from))
+}
+
+/// Where this work tree keeps its indexes by default.
+pub fn default_dir(repo: &Repo) -> PathBuf {
+    repo.git_dir.join("aigraph")
+}
+
 pub fn db_path(repo: &Repo, opts: &Opts) -> PathBuf {
-    if let Some(p) = &opts.db {
-        return p.clone();
-    }
-    if let Ok(p) = std::env::var("AIGRAPH_DB") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
     // The schema is in the name: a session still running an older aigraph keeps its own.
-    repo.git_dir.join("aigraph").join(format!("index-{}.db", crate::store::SCHEMA_VERSION))
+    custom_db(opts).unwrap_or_else(|| default_dir(repo).join(format!("index-{}.db", crate::store::SCHEMA_VERSION)))
 }
 
 pub fn open_repo(opts: &Opts) -> Res<Repo> {
@@ -255,6 +258,7 @@ pub fn ready(opts: &Opts) -> Res<Ready> {
             return Err(stale(None, &repo, None, "no index yet"));
         }
         let (store, rep) = create(&repo, &path, opts)?;
+        old_index::sweep(&repo, opts);
         let stamp = store.stamp()?;
         return Ok(Ready { repo, store, stamp, fresh: true, updated: Some(rep) });
     }
@@ -278,6 +282,7 @@ pub fn ready(opts: &Opts) -> Res<Ready> {
     }
     let (listing, look) = d.plan();
     let rep = index::update(&repo, &mut store, listing, Some(&look), false, opts.extractors)?;
+    old_index::sweep(&repo, opts);
     let stamp = store.stamp()?;
     Ok(Ready { repo, store, stamp, fresh: true, updated: Some(rep) })
 }
