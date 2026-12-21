@@ -70,3 +70,34 @@ changed name was in the middle of a receiver (`c.X.foo()`).
 The hostile-repo suite passes on Windows and on Linux (real symlinks). The Linux
 binary was also run against a hostile repo from inside an agent platform that uses it, with the
 positive controls firing: nothing in the repo was executed.
+
+### 0.2.0: Rust, WebSocket and object methods, tests in the risk (2026-12-21)
+
+Same repo (11,481 files, 683,546 edges), same Windows PC, other work running. Commands
+alternated with 0.1.1 one by one, 9 runs each; paired median difference:
+
+| | 0.1.1 | 0.2.0 |
+|---|---|---|
+| `impact`, hub symbol | 185 ms | 111 ms |
+| `detect-changes --staged` | 212 ms | 146 ms |
+| `detect-changes` | 304 ms | 266 ms |
+| `detect-changes --base HEAD~5` | 499 ms | 442 ms |
+| `query`, `context`, `routes` | 56–68 ms | same (±2 ms, minimum equal) |
+| One-file update (n=8) | 140 ms | 138 ms |
+| Full index (n=3) | 21.6–25.8 s | 21.7–23.3 s |
+
+What changed in the graph of that repo: 7,763 fewer `name` edges (guesses by a unique name
+that the file could not mean, such as a library call linked to a function nested in another
+file), none of the exact ones; 618 reads of enum members linked; 392 methods of object
+literals; 5 WebSocket routes. aigraph's own repo, now in Rust: 91 files instead of 14.
+
+Equal to a full index, row by row: 60 real commits (4 comparisons) and 16 of aigraph's own,
+in Rust (6); random stories with every update compared, 150 + 150 with new seeds for each
+language family. A cold review by two agents that had not written the code found 19 faults,
+all reproduced and fixed with a test that failed first, and planted faults caught: in Rust
+26 of 26 (5 after adding tests), elsewhere 19 of 20 (2 after adding tests; the other one
+changes no answer). Rust
+exact and alias edges read one by one in three crates: 59 of 60 right, and the wrong one fixed.
+
+How the risk counts tests was measured on 73,791 symbols before it was chosen: 16 % change
+level (11,002 up, 774 down).

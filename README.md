@@ -66,7 +66,11 @@ For Claude Code, in `.mcp.json`:
 - A WebSocket or HTTP call whose URL is a variable, or a constant of another file, has no route.
 - A name written as a string (`monkeypatch.setattr(mod, "name", …)`) is not a reference.
 - Rust: code that macros generate, names captured in format strings (`"{NAME}"`), methods
-  reached through `Deref` or a type alias, and `cfg` variants (all are read as if active).
+  reached through `Deref` or a type alias, an `impl` written under an alias of its type, and
+  `cfg` variants (all are read as if active; two in one function resolve to the first). A call
+  on a value returned from another file is a guess by name, or nothing.
+- The user's global git excludes file is not watched: after editing it, run `aigraph index`.
+- Tested on Windows; the 0.2.0 changes have not run on Linux yet.
 
 ## Develop
 
