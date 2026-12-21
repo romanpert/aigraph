@@ -111,7 +111,7 @@ impl<'a> Walker<'a> {
                 let i = sc.sym.filter(|&i| sc.kind == ScopeKind::Module && self.facts.symbols[i].kind == SymbolKind::Variable)?;
                 return Some(i);
             }
-            Owner::Default if sc.kind == ScopeKind::Module => ("default".to_string(), true),
+            Owner::Default => ("default".to_string(), true),
             Owner::Call(name) if sc.kind != ScopeKind::Function && !self.facts.is_test => (name, false),
             _ => return None,
         };

@@ -102,8 +102,9 @@ export default defineY({ run() {} });
 fn objects_in_calls_inside_functions_and_tests_stay_quiet() {
     let o = out(TS, "function f() { register({ a() {} }); }\n");
     lacks(&o, "Method");
-    let o = out("apps/web/src/x.test.ts", "vi.mock('m', () => ({ a: () => 1 }));\n");
+    let o = out("apps/web/src/x.test.ts", "register({ a() {} });\n");
     lacks(&o, "Method");
+    has(&out(TS, "register({ a() {} });\n"), "sym Method register().a 1-1 parent=register() sig=\"a() {}\"");
     let o = out(TS, "function f() { const h = { a() {} }; }\n");
     lacks(&o, "Method");
 }
@@ -113,6 +114,13 @@ fn objects_nest_four_levels_as_symbols_and_no_more() {
     let at = |levels: usize| out(TS, &format!("export const d = {}{}{};\n", "{ a: ".repeat(levels), "{ f() {} }", " }".repeat(levels)));
     has(&at(3), "sym Method d.a.a.a.f 1-1 parent=d.a.a.a exported sig=\"f() {}\"");
     lacks(&at(4), "Method");
+}
+
+#[test]
+fn a_deep_object_beside_a_function_is_data_past_the_limit() {
+    let o = out(TS, "export const d = { a: { a: { a: { f() {}, b: { g() {} } } } } };\n");
+    has(&o, "sym Method d.a.a.a.f 1-1 parent=d.a.a.a exported sig=\"f() {}\"");
+    lacks(&o, "d.a.a.a.b");
 }
 
 #[test]
@@ -203,6 +211,10 @@ fn reading_a_python_enum_member_is_a_member_ref_to_the_enum() {
 fn python_attribute_reads_that_are_not_enum_like_stay_quiet() {
     let src = "def f(self, a):\n    self.Color.x; a.b.c; os.path.join; Color.make(); a.Foo\n    return cls.Kind.z\n";
     lacks(&out(PY, src), "Member");
+    // a subscript that is not a string is not a lookup by name
+    lacks(&out(PY, "def f(i):\n    return Color[i]\n"), "Member");
+    lacks(&out(TS, "export function f(i) { return Color[i]; }\n"), "Member");
+    has(&out(PY, "def f():\n    return Color['RED']\n"), "ref Member Color recv=- from=f line=2");
 }
 
 // ---- planted faults ------------------------------------------------------------------

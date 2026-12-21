@@ -41,7 +41,7 @@ impl<'a> Walker<'a> {
         };
         let Some((name, recv)) = member_owner(&chain).filter(|(name, _)| is_enum_like(name)) else { return };
         let root = chain.split('.').next().unwrap_or("");
-        if matches!(root, "self" | "cls") || BUILTINS.contains(&root) || self.is_local(root) {
+        if BUILTINS.contains(&root) || self.is_local(root) {
             return;
         }
         if self.member_seen.insert((from, name.to_string(), recv.map(String::from))) {
