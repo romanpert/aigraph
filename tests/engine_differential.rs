@@ -97,7 +97,7 @@ fn common(r: &mut Rng, path: &str) -> String {
             // Inside a function: its class, then a method of that class.
             0 => format!("def {} f.{} # #", r.pick(&["class", "function"]), r.pick(CLASSES)),
             1 => format!("def method f.{}.{} # #", r.pick(CLASSES), r.pick(FUNCS)),
-            2 => format!("def class f # #"),
+            2 => "def class f # #".to_string(),
             _ => format!("def class {}.{} # #", r.pick(CLASSES), r.pick(CLASSES)),
         },
         4 => format!("def function {} # #{}", r.pick(FUNCS), if r.one_in(2) { " exported" } else { "" }),
