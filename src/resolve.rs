@@ -126,6 +126,7 @@ pub fn ref_kind_str(k: RefKind) -> &'static str {
         RefKind::Instantiate => "instantiate",
         RefKind::Render => "render",
         RefKind::Reference => "reference",
+        RefKind::Member => "member",
     }
 }
 
@@ -419,6 +420,9 @@ fn apply_options(cfg: &mut TsCfg, v: &serde_json::Value, dir: &str) {
 
 /// Re-exports followed from an import to the definition (contract rule 2).
 const MAX_HOPS: u32 = 5;
+
+/// Python bases that make a class an enum, as the last part of the name.
+const ENUM_BASES: [&str; 8] = ["Enum", "IntEnum", "StrEnum", "Flag", "IntFlag", "ReprEnum", "TextChoices", "IntegerChoices"];
 
 /// What a name that is unique in the repo may be, by how it is used.
 const FALLBACK: [&[SymbolKind]; 5] = [
@@ -842,8 +846,10 @@ impl Ctx {
             for v in mem.values() {
                 for &s in v {
                     let k = self.syms[s].kind;
+                    // `export default { … }` is a variable named `default`.
+                    let object = k == SymbolKind::Variable && self.syms[s].name == "default";
                     if self.syms[s].exported
-                        && matches!(k, SymbolKind::Component | SymbolKind::Function | SymbolKind::Class)
+                        && (object || matches!(k, SymbolKind::Component | SymbolKind::Function | SymbolKind::Class))
                     {
                         exported.push(s);
                     }
@@ -1227,6 +1233,11 @@ impl Ctx {
 
     /// Rule 2 for one ref.
     fn resolve_ref(&self, file: usize, from: Option<usize>, name: &str, receiver: Option<&str>, kind: &str) -> Option<(usize, Conf)> {
+        if kind == "member" {
+            // `Color.RED` reads `Color`, but only an enum is read that way.
+            let hit = self.resolve_as(file, from, name, receiver, &[SymbolKind::Class, SymbolKind::Enum])?;
+            return (self.is_enum(hit.0) && Some(hit.0) != from).then_some(hit);
+        }
         let fallback_kinds = FALLBACK[match (kind, receiver.is_some()) {
             ("instantiate" | "inherits", _) => 0,
             ("render", _) => 1,
@@ -1234,6 +1245,17 @@ impl Ctx {
             ("call", true) => 3,
             _ => 4,
         }];
+        self.resolve_as(file, from, name, receiver, fallback_kinds)
+    }
+
+    fn is_enum(&self, s: usize) -> bool {
+        let sym = &self.syms[s];
+        sym.kind == SymbolKind::Enum
+            || (sym.kind == SymbolKind::Class
+                && sym.bases.iter().filter_map(|b| base_name(b)).any(|b| ENUM_BASES.contains(&b.rsplit('.').next().unwrap_or(b))))
+    }
+
+    fn resolve_as(&self, file: usize, from: Option<usize>, name: &str, receiver: Option<&str>, fallback_kinds: &[SymbolKind]) -> Option<(usize, Conf)> {
         let Some(rcv) = receiver.filter(|r| !r.is_empty()) else {
             if let Some(r) = self.bind(file, name) {
                 if let Some(s) = r.sym {
@@ -1545,7 +1567,7 @@ fn write_refs(tx: &Transaction, refs: &[RefRow], resolved: Vec<Option<(i64, Conf
             st.edges_deleted += 1;
         }
         if let Some((dst, conf)) = new {
-            ins.execute(params![r.from, dst, r.kind, r.line, conf, r.file_id, r.id])?;
+            ins.execute(params![r.from, dst, static_kind(&r.kind), r.line, conf, r.file_id, r.id])?;
             st.edges_inserted += 1;
         }
     }

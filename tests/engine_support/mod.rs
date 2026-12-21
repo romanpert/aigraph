@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! def <kind> <qualname> <start> <end> [bases=A,B] [exported]
-//! ref <call|instantiate|render|reference> <name> <line> [from=<qualname>] [recv=<r>]
+//! ref <call|instantiate|render|reference|member> <name> <line> [from=<qualname>] [recv=<r>]
 //! import <local> <module> [imported=<x>] [level=<n>] [line=<n>] [reexport]
 //! route <serve|call> <METHOD> <path> [router=<r>] [prefix=<p>] [from=<q>] [line=<n>]
 //! router <name> [into=<parent>] [prefix=<p>]
@@ -64,6 +64,7 @@ impl Extractor for FakeEx {
                         "call" => RefKind::Call,
                         "instantiate" => RefKind::Instantiate,
                         "render" => RefKind::Render,
+                        "member" => RefKind::Member,
                         _ => RefKind::Reference,
                     };
                     let from = opt(rest, "from").and_then(|q| idx(&f, &q));

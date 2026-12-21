@@ -790,7 +790,7 @@ impl Sight {
     /// Ids of the refs outside `own` (and `dirty`, which are read whole). `None`: too many.
     fn refs(&mut self, tx: &Transaction, names: &FxSet<String>, own: &FxSet<i64>, dirty: &FxSet<i64>) -> Result<Option<Vec<i64>>> {
         let mut out = Vec::new();
-        let mut st = tx.prepare_cached("SELECT id, file_id, receiver FROM refs WHERE name = ?1")?;
+        let mut st = tx.prepare_cached("SELECT id, file_id, receiver, kind FROM refs WHERE name = ?1")?;
         for name in names {
             let mut all: Option<bool> = None;
             let mut rows = st.query([name])?;
@@ -803,7 +803,8 @@ impl Sight {
                     Some(a) => a,
                     None => *all.insert(self.unique_changed(tx, name)?),
                 };
-                if every || self.sees(tx, file, r.get_ref(2)?.as_str_or_null()?)? {
+                // A member read depends on what its owner is (an enum or not), not on a binding.
+                if every || r.get_ref(3)?.as_str()? == "member" || self.sees(tx, file, r.get_ref(2)?.as_str_or_null()?)? {
                     out.push(r.get(0)?);
                 }
             }
