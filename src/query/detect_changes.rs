@@ -186,6 +186,11 @@ fn worktree_changes(store: &Store, repo: &Repo, root: &Root, base: &HashMap<Stri
             if base.get(&o.path).is_some_and(Entry::is_submodule) {
                 return Seen::Same;
             }
+            if let (Some(_), Some(size), Some(mtime)) = (&o.git, o.size, o.mtime) {
+                if root.quick_same(&o.path, mtime, size) {
+                    return Seen::Same;
+                }
+            }
             let Ok(m) = root.stat(&o.path) else { return Seen::Gone };
             let (size, mtime) = (m.len() as i64, mtime_ns(&m));
             if o.git.is_some() && o.size == Some(size) && o.mtime == Some(mtime) {
@@ -327,12 +332,16 @@ pub fn run(store: &Store, repo: &Repo, a: &Args) -> Res<Value> {
     } else {
         Some(repo.resolve_ref(a.base).map_err(|e| Fail::usage(format!("{e:#}")))?)
     };
-    let base = match &commit {
-        Some(c) => repo.ls_tree(c)?,
-        None => HashMap::new(), // unborn branch: everything is new
+    let tree = || match &commit {
+        Some(c) => repo.ls_tree(c),
+        None => Ok(HashMap::new()), // unborn branch: everything is new
     };
-    let mut changes =
-        if a.staged { staged_changes(&base, repo.ls_stage()?) } else { worktree_changes(store, repo, &root, &base)? };
+    let mut changes = if a.staged {
+        let (base, index) = rayon::join(tree, || repo.ls_stage());
+        staged_changes(&base?, index?)
+    } else {
+        worktree_changes(store, repo, &root, &tree()?)?
+    };
     changes.sort_by(|x, y| x.path.cmp(&y.path));
 
     // Fetch every blob needed with one git process.
