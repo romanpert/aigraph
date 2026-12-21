@@ -318,10 +318,11 @@ pub fn render_text(v: &Value) -> String {
         }
     } else if let Some(t) = v.get("target") {
         o.push_str(&format!(
-            "{}\nrisk {}  upstream {}  files {}  truncated {}\n",
+            "{}\nrisk {}  upstream {}  test files {}  files {}  truncated {}\n",
             sym_line(t),
             v["risk"].as_str().unwrap_or(""),
             v["upstream_symbols"],
+            v["test_files"],
             v["files"],
             v["truncated"]
         ));

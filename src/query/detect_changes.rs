@@ -6,7 +6,7 @@
 //! index are listed as object ids, compared with the ids stored at indexing time, and only
 //! files that differ are read and diffed here.
 
-use super::impact::{bfs, risk, Dir};
+use super::impact::{bfs, Dir};
 use super::filtered::{self, Verdict};
 use super::{sym_from_row, Sym, SYM_SELECT};
 use crate::guard;
@@ -315,7 +315,7 @@ fn changed_json(conn: &Connection, s: &Sym, lines: (u32, u32)) -> Res<Value> {
     Ok(json!({
         "symbol": s.to_json(),
         "lines": [lines.0, lines.1],
-        "impact": {"risk": risk(w.counted, w.route_reached, w.files), "callers": w.direct},
+        "impact": {"risk": w.risk(), "callers": w.direct},
     }))
 }
 
