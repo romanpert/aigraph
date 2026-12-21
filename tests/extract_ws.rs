@@ -28,12 +28,15 @@ fn ws_calls_fault_constant_method() {
 }
 
 #[test]
-fn ws_calls_fault_swapped_scheme_and_host() {
+fn a_websocket_to_another_server_is_not_ours() {
     let src = read("web/ws.ts");
-    // The host is not part of the path: `wss://example.test/ws/c` is `/ws/c`.
-    let bad = out(TS, &plant(&src, "wss://example.test/ws/c", "wss://ws/c/example.test"));
-    assert!(out(TS, &src).contains("route Call WS /ws/c "));
-    assert!(!bad.contains("route Call WS /ws/c "), "{bad}");
+    // As with `fetch`: a host written out that is not this machine serves someone else's route.
+    assert!(!out(TS, &src).contains("/ws/c"));
+    let hosts = [("127.0.0.1:80", true), ("[::1]:80", true), ("${host}", true), ("localhost.evil.test", false), ("example.test:80", false)];
+    for (host, ours) in hosts {
+        let got = out(TS, &plant(&src, "\"ws://localhost:3000/ws/k\"", &format!("`ws://{host}/ws/k`")));
+        assert_eq!(got.contains("route Call WS /ws/k "), ours, "{host}");
+    }
 }
 
 #[test]

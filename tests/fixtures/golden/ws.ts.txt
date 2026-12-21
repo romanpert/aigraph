@@ -1,10 +1,10 @@
 sym Variable BASE 1-1 parent=- sig="const BASE = \"/ws/base\";"
-sym Function open 3-15 parent=- exported sig="export function open(base: string, t: string, url: string) {"
+sym Function open 3-16 parent=- exported sig="export function open(base: string, t: string, url: string) {"
 ref Reference BASE recv=- from=open line=7
 route Call WS /ws/a router=- prefix=- from=open line=4
 route Call WS /ws/b router=- prefix=- from=open line=5
-route Call WS /ws/c router=- prefix=- from=open line=6
 route Call WS /ws/base router=- prefix=- from=open line=7
 route Call GET /api/events/${t} router=- prefix=- from=open line=8
 route Call WS /ws/f/${t} router=- prefix=- from=open line=9
 route Call WS /ws/i router=- prefix=- from=open line=12
+route Call WS /ws/k router=- prefix=- from=open line=14

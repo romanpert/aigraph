@@ -183,13 +183,17 @@ pub fn collect_errors(root: Node, out: &mut Vec<(u32, String)>) {
 }
 
 /// Path of a WebSocket URL: scheme and host dropped, a leading base placeholder too (`open` is
-/// `${` for templates, `{` for f-strings), the query cut. `None` when no literal path is left.
+/// `${` for templates, `{` for f-strings), the query cut. `None` when no literal path is left,
+/// or when the host is written out and is not this machine: someone else serves that path.
 pub fn ws_path(url: &str, open: &str) -> Option<String> {
     let u = url.trim();
     let rest = match u.find("://").filter(|&i| !u[..i].contains('/')) {
         Some(i) => {
-            let r = &u[i + 3..];
-            &r[r.find('/')?..]
+            let (host, _) = u[i + 3..].split_once('/')?;
+            if !host.contains('{') && !is_this_machine(host) {
+                return None;
+            }
+            &u[i + 3 + host.len()..]
         }
         None => match u.strip_prefix(open) {
             Some(r) => &r[r.find('}')? + 1..],
@@ -198,6 +202,11 @@ pub fn ws_path(url: &str, open: &str) -> Option<String> {
     };
     let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
     (rest.starts_with('/') && has_text(rest)).then(|| rest.to_string())
+}
+
+fn is_this_machine(host: &str) -> bool {
+    let port = host.rfind(':').filter(|&i| host[i + 1..].bytes().all(|b| b.is_ascii_digit()));
+    matches!(&host[..port.unwrap_or(host.len())], "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0")
 }
 
 /// Some alphanumeric text outside `{…}`.

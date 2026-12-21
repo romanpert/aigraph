@@ -11,5 +11,6 @@ export function open(base: string, t: string, url: string) {
   const h = new WebSocket(`${base}`);
   const i = new WebSocket(`${proto}://${base}/ws/i`);
   const j = new WebSocket("ws://localhost:3000");
-  return [a, b, c, d, e, f, g, h, i, j];
+  const k = new WebSocket("ws://localhost:3000/ws/k");
+  return [a, b, c, d, e, f, g, h, i, j, k];
 }

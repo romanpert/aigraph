@@ -40,6 +40,6 @@ routes = [WebSocketRoute("/plain", plain), WebSocketRoute("/anon", endpoint=plai
 async def client(session, base, url):
     await websockets.connect("ws://localhost:8000/ws/42?token=x")
     await websockets.connect(f"{base}/ws/{url}")
-    await session.ws_connect(f"wss://host/api/v1/ws/{url}")
+    await session.ws_connect(f"wss://{base}/api/v1/ws/{url}")
     await websockets.connect(url)
     await websockets.connect(f"ws://127.0.0.1:{url}/?fps=1")
