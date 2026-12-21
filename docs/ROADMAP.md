@@ -14,6 +14,14 @@ HTTP routes (FastAPI serve + web call + Next.js route.ts, router prefixes joined
 tests. impact / context / detect-changes / query / routes / status, CLI + MCP.
 Freshness stamp; never answers stale. Index in `<git-dir>/aigraph/`.
 
+Updates resolve in parts (0.1.1): an edit costs what it reaches, not the size of the repo.
+Next on speed, in order of what is left to gain:
+- The freshness gate: it stats every file on every read (40–50 ms idle, 90–180 ms on a busy
+  PC), now more than the resolution itself. A watcher inside the MCP process could update
+  in the background, but the gate stays: a late event must never become a stale answer.
+- The module map, rebuilt on every update (~30 ms).
+- `__init__.py`, `index.ts`, tsconfig and star-import changes still load the whole graph.
+
 ## Phase 2 — every file is a node
 - Every tracked file becomes a `File` node with kind (code, doc, config, data, asset,
   binary), size, content sha, last commit touching it.

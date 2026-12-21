@@ -15,7 +15,7 @@ pub struct Cli {
     /// Run as if started in <dir>.
     #[arg(short = 'C', global = true, value_name = "DIR")]
     pub dir: Option<PathBuf>,
-    /// Index database (default: <git-dir>/aigraph/index.db; env AIGRAPH_DB).
+    /// Index database (default: <git-dir>/aigraph/index-<schema>.db; env AIGRAPH_DB).
     #[arg(long, global = true)]
     pub db: Option<PathBuf>,
     /// Organisation id stored in the index; opening with another one fails.
@@ -210,10 +210,17 @@ fn run_index(opts: &Opts, full: bool, is_index: bool) -> Res<Value> {
             let (store, rep) = fresh::create(&repo, &path, &opts2)?;
             return Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)));
         }
-        let rep = index::update(&repo, &mut store, Listing::Discover, true, opts.extractors)?;
+        let rep = index::update(&repo, &mut store, Listing::Discover, None, true, opts.extractors)?;
         return Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)));
     }
-    let rep = index::update(&repo, &mut store, Listing::Discover, false, opts.extractors)?;
+    let (listing, look) = match is_index {
+        true => (Listing::Discover, None),
+        false => {
+            let (listing, look) = fresh::drift(&repo, &store, &stamp)?.plan();
+            (listing, Some(look))
+        }
+    };
+    let rep = index::update(&repo, &mut store, listing, look.as_deref(), false, opts.extractors)?;
     Ok(with_index(report_json(&rep), store.stamp()?.to_json(true)))
 }
 

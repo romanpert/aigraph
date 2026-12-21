@@ -17,7 +17,7 @@ script). Change it here first, then the code.
 
 ## Where the index lives
 
-- Default: `<git-dir>/aigraph/index.db` (`git rev-parse --git-dir`): per worktree,
+- Default: `<git-dir>/aigraph/index-<schema version>.db` (`git rev-parse --git-dir`): per worktree,
   outside the working tree, not tracked, not mirrored as source.
 - `--db <path>` / `AIGRAPH_DB` overrides (for a host that keeps indexes elsewhere).
 - `--org <id>`: stored in `meta.org_id` at creation; opening with a different
@@ -72,7 +72,7 @@ CRITICAL ≥ 60) and bumped one level when a route or > 10 files are reached.
 
 `meta(key PK, value)` · `files(id PK, path UNIQUE, lang, blob_sha, size, is_test, parse_errors, first_error, panicked, exports NULL, mtime_ns, git_sha, git_sha_lf)` ·
 `symbols(id PK, file_id, kind, name, qualname, start_line, end_line, parent_id, signature, doc, exported)` ·
-`imports(file_id, local, module, imported, level, line, reexport, target_file_id NULL)` ·
+`imports(file_id, local, module, imported, level, line, reexport, target_file_id NULL, target_symbol_id NULL, confidence NULL)` ·
 `refs(id PK, file_id, from_symbol_id NULL, kind, name, receiver, line)` — raw, per file ·
 `edges(src_id, dst_id, kind, line, confidence, file_id)` — resolved, rebuilt by `resolve` ·
 `routes(id PK, file_id, side, method, path_raw, path_norm, symbol_id, line, router, prefix_hint, truncated)` ·
@@ -80,8 +80,14 @@ CRITICAL ≥ 60) and bumped one level when a route or > 10 files are reached.
 `unmapped(path PK, reason, lang NULL, …)` · `dirs(path PK, mtime_ns)` ·
 `symbols_fts` (FTS5, contentless over name tokens, qualname, path, signature, doc).
 
-Extraction is incremental per file (by git blob sha); resolution is global and in
-memory, then writes only the edge rows that changed.
+Extraction is incremental per file (by git blob sha). Resolution after an edit reads only
+the files the edit can reach (`resolve/partial.rs`): the names whose meaning may have
+changed, closed over imports and inheritance, and the refs that use them. When files are
+added, removed or renamed, a tsconfig changes, a star import changes, or the edit reaches
+too much, it resolves with the whole graph in memory. Both use the same rules, both write
+only the rows that changed, and both must leave the graph a full index gives
+(`tests/engine_differential.rs`, `scripts/replay.py`). `resolve.partial_files` in the
+report says which ran: 0 = the whole graph, and then `resolve.whole_because` says why.
 
 ## Resolution rules (owner: `resolve.rs`)
 

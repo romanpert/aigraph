@@ -118,10 +118,23 @@ pub fn discover_walk(root: &Path) -> Vec<String> {
 }
 
 /// Load what the store knows about every listed file (mapped and unmapped).
-pub(crate) fn load_stored(tx: &rusqlite::Connection) -> Result<HashMap<String, Stored>> {
+/// With `only`, about those paths and no others.
+pub(crate) fn load_stored(tx: &rusqlite::Connection, only: Option<&[String]>) -> Result<HashMap<String, Stored>> {
     let mut m = HashMap::new();
-    let mut st = tx.prepare("SELECT path, id, blob_sha, mtime_ns, size FROM files")?;
-    let rows = st.query_map([], |r| {
+    let args = match only {
+        None => vec![None],
+        Some(paths) => paths.iter().map(Some).collect(),
+    };
+    for path in args {
+        read_stored(tx, path, &mut m)?;
+    }
+    Ok(m)
+}
+
+fn read_stored(tx: &rusqlite::Connection, path: Option<&String>, m: &mut HashMap<String, Stored>) -> Result<()> {
+    let cond = if path.is_some() { " WHERE path = ?1" } else { "" };
+    let mut st = tx.prepare_cached(&format!("SELECT path, id, blob_sha, mtime_ns, size FROM files{cond}"))?;
+    let rows = st.query_map(rusqlite::params_from_iter(path), |r| {
         Ok((
             r.get::<_, String>(0)?,
             Stored { file_id: Some(r.get(1)?), sha: r.get(2)?, mtime: r.get(3)?, size: r.get(4)?, reason: None },
@@ -131,8 +144,8 @@ pub(crate) fn load_stored(tx: &rusqlite::Connection) -> Result<HashMap<String, S
         let (p, s) = row?;
         m.insert(p, s);
     }
-    let mut st = tx.prepare("SELECT path, reason, blob_sha, mtime_ns, size FROM unmapped")?;
-    let rows = st.query_map([], |r| {
+    let mut st = tx.prepare_cached(&format!("SELECT path, reason, blob_sha, mtime_ns, size FROM unmapped{cond}"))?;
+    let rows = st.query_map(rusqlite::params_from_iter(path), |r| {
         Ok((
             r.get::<_, String>(0)?,
             Stored {
@@ -148,7 +161,7 @@ pub(crate) fn load_stored(tx: &rusqlite::Connection) -> Result<HashMap<String, S
         let (p, s) = row?;
         m.insert(p, s);
     }
-    Ok(m)
+    Ok(())
 }
 
 enum Work {
@@ -358,13 +371,29 @@ pub fn name_tokens(name: &str) -> String {
 
 struct FileRows<'a> {
     tx: &'a Transaction<'a>,
+    full: bool,
     fts: Vec<(i64, String, String, String, String, String)>,
     taken: HashSet<i64>,
     /// Files that have, or had, a star import.
     barrels: HashSet<i64>,
+    /// `(class, base)` edges of the files deleted or replaced.
+    old_inherits: Vec<(i64, i64)>,
+    edges_deleted: i64,
+    symbols_added: i64,
+    /// Compare what the files show before and after? If so, the files gone, as they were.
+    compare: bool,
+    gone: Vec<(i64, resolve::partial::Iface)>,
 }
 
 impl FileRows<'_> {
+    /// Is this symbol id free? Then it is taken.
+    fn claim(&mut self, id: i64) -> Result<bool> {
+        if !self.taken.insert(id) {
+            return Ok(false);
+        }
+        Ok(self.full || !self.tx.prepare_cached("SELECT 1 FROM symbols WHERE id=?1")?.exists([id])?)
+    }
+
     fn passes_on(&mut self, file_id: i64, local: String, names: &mut HashSet<String>) {
         if matches!(local.as_str(), "" | "*") {
             self.barrels.insert(file_id);
@@ -376,13 +405,16 @@ impl FileRows<'_> {
     fn delete_file_rows(&mut self, file_id: i64, names: &mut HashSet<String>) -> Result<()> {
         let tx = self.tx;
         {
+            let mut st = tx.prepare_cached("SELECT src_id, dst_id FROM edges WHERE file_id=?1 AND kind='inherits'")?;
+            for e in st.query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                self.old_inherits.push(e?);
+            }
             let mut st = tx.prepare_cached("SELECT id, name FROM symbols WHERE file_id=?1")?;
             let rows = st.query_map([file_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
             let mut del = tx.prepare_cached("DELETE FROM symbols_fts WHERE rowid=?1")?;
             for row in rows {
                 let (id, name) = row?;
                 del.execute([id])?;
-                self.taken.remove(&id);
                 names.insert(name);
             }
             // Names the file only passes on, and whether it passes on names not listed.
@@ -403,7 +435,12 @@ impl FileRows<'_> {
             "DELETE FROM routes WHERE file_id=?1",
             "DELETE FROM routers WHERE file_id=?1",
         ] {
-            tx.prepare_cached(sql)?.execute([file_id])?;
+            let n = tx.prepare_cached(sql)?.execute([file_id])? as i64;
+            match sql {
+                s if s.starts_with("DELETE FROM edges") => self.edges_deleted += n,
+                s if s.starts_with("DELETE FROM symbols") => self.symbols_added -= n,
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -424,7 +461,7 @@ impl FileRows<'_> {
             *n += 1;
             let mut id = stable_id(&[path, &s.qualname, k, &occ]);
             let mut salt = 0u32;
-            while !self.taken.insert(id) {
+            while !self.claim(id)? {
                 salt += 1;
                 id = stable_id(&[path, &s.qualname, k, &occ, &salt.to_string()]);
             }
@@ -435,7 +472,7 @@ impl FileRows<'_> {
         } else {
             let mut id = stable_id(&[path, "<module>", "module", "0"]);
             let mut salt = 0u32;
-            while !self.taken.insert(id) {
+            while !self.claim(id)? {
                 salt += 1;
                 id = stable_id(&[path, "<module>", "module", "0", &salt.to_string()]);
             }
@@ -445,6 +482,7 @@ impl FileRows<'_> {
             "INSERT INTO symbols(id,file_id,kind,name,qualname,start_line,end_line,parent_id,signature,doc,exported,bases)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
         )?;
+        self.symbols_added += facts.symbols.len() as i64 + i64::from(!has_module);
         if !has_module {
             let name = module_name(path);
             ins.execute(params![module_id, file_id, "module", name, "<module>", 1, nf.lines, Option::<i64>::None, path, Option::<String>::None, 1, ""])?;
@@ -524,8 +562,12 @@ impl FileRows<'_> {
     }
 }
 
-/// Bring the store up to date with the working tree. `full` wipes and rebuilds.
-pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: Extractors) -> Result<Report> {
+/// Files edited at once past which their interfaces are not compared: resolve everything.
+const MAX_EDITED: usize = 200;
+
+/// Bring the store up to date with the working tree. `full` wipes and rebuilds. `look`: the
+/// only files whose content may have changed, when the caller has already compared them.
+pub fn update(repo: &Repo, store: &mut Store, listing: Listing, look: Option<&[String]>, full: bool, ex: Extractors) -> Result<Report> {
     let t_all = Instant::now();
     let mut rep = Report::default();
     let t0_ns = now_ns();
@@ -533,6 +575,7 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
     let (paths, discovered) = match listing {
         Listing::Discover => (discover(repo)?, true),
         Listing::Given(v) => (v, true),
+        Listing::Stored if look.is_some() => (look.unwrap_or_default().to_vec(), false),
         Listing::Stored => {
             let mut v: Vec<String> = Vec::new();
             let mut st = store.conn.prepare("SELECT path FROM files UNION ALL SELECT path FROM unmapped")?;
@@ -553,11 +596,18 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
     }
     // A rebuild loads the tables bare and builds each index once, sorted.
     let indexes = if full { store::drop_indexes(&tx)? } else { Vec::new() };
-    let stored = load_stored(&tx)?;
+    let stored = load_stored(&tx, look.filter(|_| !discovered))?;
     let t = Instant::now();
     let root = Root::new(&repo.root);
     let candidates: Vec<(usize, Lang)> =
         paths.iter().enumerate().filter_map(|(i, p)| Lang::from_path(p).map(|l| (i, l))).collect();
+    let candidates: Vec<(usize, Lang)> = match look {
+        None => candidates,
+        Some(l) => {
+            let l: HashSet<&str> = l.iter().map(String::as_str).collect();
+            candidates.into_iter().filter(|c| l.contains(paths[c.0].as_str())).collect()
+        }
+    };
     let works: Vec<Work> = candidates
         .par_iter()
         .map(|&(i, lang)| process(&root, &paths[i], lang, stored.get(&paths[i]), full, ex))
@@ -567,20 +617,30 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
     let t = Instant::now();
     let mut names: HashSet<String> = HashSet::new();
     let mut changed_files: HashSet<i64> = HashSet::new();
-    let mut taken: HashSet<i64> = HashSet::new();
-    {
-        let mut st = tx.prepare("SELECT id FROM symbols")?;
-        for id in st.query_map([], |r| r.get::<_, i64>(0))? {
-            taken.insert(id?);
-        }
-    }
-    let mut rows = FileRows { tx: &tx, fts: Vec::new(), taken, barrels: HashSet::new() };
+    let mut rows = FileRows {
+        tx: &tx,
+        full,
+        fts: Vec::new(),
+        taken: HashSet::new(),
+        barrels: HashSet::new(),
+        old_inherits: Vec::new(),
+        edges_deleted: 0,
+        symbols_added: 0,
+        compare: !full && works.iter().filter(|w| matches!(w, Work::Mapped(_))).count() <= MAX_EDITED,
+        gone: Vec::new(),
+    };
+    // Paths that appeared or went, and what each edited file shows, before and after.
+    let mut moved: Vec<String> = Vec::new();
+    let mut edited: Vec<(i64, resolve::partial::Iface, resolve::partial::Iface)> = Vec::new();
     let listed: HashSet<&str> = paths.iter().map(String::as_str).collect();
     // Files gone from the listing.
     if discovered {
         for (p, s) in &stored {
             if !listed.contains(p.as_str()) {
                 remove_path(&mut rows, p, s, &mut names)?;
+                if Lang::from_path(p).is_some() {
+                    moved.push(p.clone());
+                }
                 if s.reason.is_none() {
                     rep.files_removed += 1;
                 }
@@ -609,6 +669,7 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
             Work::Gone => {
                 if let Some(s) = prev {
                     remove_path(&mut rows, path, s, &mut names)?;
+                    moved.push(path.clone());
                     if s.reason.is_none() {
                         rep.files_removed += 1;
                     }
@@ -618,7 +679,11 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
                 if let Some(s) = prev {
                     if s.file_id.is_some() {
                         remove_path(&mut rows, path, s, &mut names)?;
+                        rep.files_removed += 1;
                     }
+                }
+                if prev.is_none_or(|s| s.file_id.is_some()) {
+                    moved.push(path.clone());
                 }
                 tx.prepare_cached(
                     "INSERT INTO unmapped(path,reason,lang,blob_sha,size,mtime_ns,git_sha,git_sha_lf) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
@@ -642,8 +707,12 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
                 rep.parse_errors += nf.facts.errors.len() as u64;
                 rep.extract_panics += u64::from(nf.panicked);
                 let first_error = nf.facts.errors.first().map(|(l, m)| format!("{l}: {m}"));
+                let mut before = None;
                 let file_id = match prev.and_then(|s| s.file_id) {
                     Some(id) => {
+                        if rows.compare {
+                            before = Some(resolve::partial::Iface::read(&tx, id)?);
+                        }
                         rows.delete_file_rows(id, &mut names)?;
                         tx.prepare_cached(
                             "UPDATE files SET lang=?2, blob_sha=?3, size=?4, mtime_ns=?5, is_test=?6, parse_errors=?7,
@@ -690,6 +759,12 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
                 };
                 rows.insert_facts(file_id, path, nf, &mut names)?;
                 changed_files.insert(file_id);
+                if before.is_none() && !prev.is_some_and(|s| s.file_id.is_some()) {
+                    moved.push(path.clone());
+                }
+                if rows.compare {
+                    edited.push((file_id, before.unwrap_or_default(), resolve::partial::Iface::read(&tx, file_id)?));
+                }
             }
         }
     }
@@ -707,6 +782,10 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
     }
     rep.ms.insert("fts", t_fts.elapsed().as_millis() as u64);
     let barrels = std::mem::take(&mut rows.barrels);
+    let old_inherits = std::mem::take(&mut rows.old_inherits);
+    let (edges_deleted, symbols_added) = (rows.edges_deleted, rows.symbols_added);
+    let compare = rows.compare;
+    edited.extend(rows.gone.drain(..).map(|(id, was)| (id, was, Default::default())));
     drop(rows);
     rep.ms.insert("write", t.elapsed().as_millis() as u64);
 
@@ -716,8 +795,9 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
 
     let t = Instant::now();
     let structural = rep.files_removed > 0 || !changed_files.is_empty() || full;
+    let edited = compare.then_some(edited);
     rep.resolve = if structural {
-        resolve::run(&tx, &resolve::Change { full, changed_files, names, barrels }, &repo.root)?
+        resolve::run(&tx, &resolve::Change { full, changed_files, names, barrels, moved, old_inherits, edited }, &repo.root)?
     } else {
         resolve::Stats::default()
     };
@@ -736,7 +816,8 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
         }
     }
     let t = Instant::now();
-    write_stamp(&tx, repo)?;
+    let added = (symbols_added, rep.resolve.edges_inserted as i64 - rep.resolve.edges_deleted as i64 - edges_deleted);
+    write_stamp(&tx, repo, (!full).then_some(added))?;
     tx.commit()?;
     rep.ms.insert("commit", t.elapsed().as_millis() as u64);
     rep.ms.insert("total", t_all.elapsed().as_millis() as u64);
@@ -745,6 +826,9 @@ pub fn update(repo: &Repo, store: &mut Store, listing: Listing, full: bool, ex: 
 
 fn remove_path(rows: &mut FileRows, path: &str, s: &Stored, names: &mut HashSet<String>) -> Result<()> {
     if let Some(id) = s.file_id {
+        if rows.compare {
+            rows.gone.push((id, resolve::partial::Iface::read(rows.tx, id)?));
+        }
         rows.delete_file_rows(id, names)?;
         rows.tx.prepare_cached("DELETE FROM files WHERE id=?1")?.execute([id])?;
     }
@@ -799,12 +883,16 @@ pub fn fingerprint(conn: &rusqlite::Connection) -> Result<String> {
     Ok(sha1_hex(&buf))
 }
 
-pub fn write_stamp(tx: &rusqlite::Connection, repo: &Repo) -> Result<()> {
+/// `added`: symbols and edges added since the last stamp (counting them all is slow).
+pub fn write_stamp(tx: &rusqlite::Connection, repo: &Repo, added: Option<(i64, i64)>) -> Result<()> {
     let head = repo.head()?.unwrap_or_default();
     let count = |sql: &str| -> Result<i64> { Ok(tx.query_row(sql, [], |r| r.get(0))?) };
     let files = count("SELECT COUNT(*) FROM files")?;
-    let symbols = count("SELECT COUNT(*) FROM symbols")?;
-    let edges = count("SELECT COUNT(*) FROM edges")?;
+    let last = store::Stamp::load(tx)?;
+    let (symbols, edges) = match added {
+        Some((s, e)) => (last.symbols + s, last.edges + e),
+        None => (count("SELECT COUNT(*) FROM symbols")?, count("SELECT COUNT(*) FROM edges")?),
+    };
     store::set_meta(tx, "head_commit", &head)?;
     store::set_meta(tx, "dirty_fingerprint", &fingerprint(tx)?)?;
     store::set_meta(tx, "indexed_at", &store::now_rfc3339())?;

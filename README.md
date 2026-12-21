@@ -29,7 +29,7 @@ aigraph mcp                            # the same, as a stdio MCP server
 ```
 
 `-C <dir>` runs elsewhere, `--db <path>` moves the index (default
-`<git-dir>/aigraph/index.db`), `--org <id>` binds it to an organisation, `--no-update`
+`<git-dir>/aigraph/index-<schema>.db`), `--org <id>` binds it to an organisation, `--no-update`
 refuses instead of updating, `--format text` is for people. A name can be `name`,
 `Class.method` or `path/file.py:Class.method`.
 

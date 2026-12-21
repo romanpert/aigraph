@@ -40,6 +40,31 @@ truth = the files whose `import` statement brings it from its module.
 
 Not measured: an idle Windows PC, and the VM with the index on its disk.
 
+### 0.1.1: updates in parts (2026-12-21)
+
+An update now reads only the files an edit can reach. Same repo (11,341 files, 677,665
+edges), same Windows PC, CPU at 100 % from other work:
+
+| | 0.1.0 | 0.1.1 |
+|---|---|---|
+| Resolving a one-file edit | 1,000–1,156 ms | 44–49 ms (n=3) |
+| Edit a file, then `query` (whole process, median) | 1,591 ms (n=7) | 477 ms (n=7) |
+| `query`, nothing changed (whole process, median) | 539 ms (n=5) | 245 ms (n=5) |
+
+90 real commits replayed one by one with `scripts/replay.py` (0.1.1 only): 1–3 files, 242 ms
+median, 947 max (n=27); 4–10 files, 687 ms, 1,200 max (n=23); 11 or more, 1.6 s, 4.5 s max
+(n=22, one of them with the whole graph). The CPU was shared, so the maxima are noisy.
+
+Correct as well as fast: the graph was equal, row by row, to a full index at each of the
+3 points compared in those 90 commits, and after every edit of 150 random stories of 12
+edits (1,392 updates in parts, 185 of them with files that came or went). Of 18 faults
+planted in the new code 16 were caught; the other 2 change nothing (what they remove is
+also done elsewhere).
+
+0.1.0 had two bugs that this comparison found: after an update (not after a full index) a
+call kept its old target when a base class two files away changed its own base, and when the
+changed name was in the middle of a receiver (`c.X.foo()`).
+
 ## Security
 
 The hostile-repo suite passes on Windows and on Linux (real symlinks). The Linux

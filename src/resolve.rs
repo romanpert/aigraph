@@ -18,6 +18,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc as Rc2, Mutex};
 
+pub mod partial;
+use partial::{Iface, Part};
+
 /// FxHash: the resolver does millions of string-keyed lookups; SipHash is the cost there.
 #[derive(Default)]
 pub struct Fx(u64);
@@ -50,10 +53,22 @@ pub struct Change {
     pub names: HashSet<String>,
     /// Changed/removed files that have, or had, a star import: they pass on unlisted names.
     pub barrels: HashSet<i64>,
+    /// Paths added or removed.
+    pub moved: Vec<String>,
+    /// `(class, base)` edges the changed and removed files had.
+    pub old_inherits: Vec<(i64, i64)>,
+    /// What each changed file shows to the rest, before and after (a file that is new or
+    /// gone shows nothing on that side). `None` when too many changed to compare.
+    pub edited: Option<Vec<(i64, Iface, Iface)>>,
 }
 
 #[derive(Debug, Default, Serialize, Clone)]
 pub struct Stats {
+    /// Files read to resolve the change; 0 = the whole graph was loaded.
+    pub partial_files: u64,
+    /// Why the whole graph was loaded for an update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whole_because: Option<&'static str>,
     pub refs_considered: u64,
     pub refs_resolved: u64,
     pub by_confidence: BTreeMap<String, u64>,
@@ -90,6 +105,14 @@ impl Conf {
             Conf::Alias => "alias",
             Conf::Import => "import",
             Conf::Name => "name",
+        }
+    }
+    fn parse(s: &str) -> Conf {
+        match s {
+            "exact" => Conf::Exact,
+            "alias" => Conf::Alias,
+            "import" => Conf::Import,
+            _ => Conf::Name,
         }
     }
     fn worst(self, o: Conf) -> Conf {
@@ -139,6 +162,9 @@ struct ImpI {
     reexport: bool,
     old_file: Option<i64>,
     old_sym: Option<i64>,
+    old_conf: Option<Conf>,
+    /// File of `old_sym` (partial contexts only).
+    old_sym_file: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +174,7 @@ struct ImpRes {
     conf: Conf,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct TsCfg {
     base_url: Option<String>,
     paths: Vec<(String, Vec<String>)>,
@@ -233,6 +259,8 @@ pub(crate) struct Ctx {
     pkgs: FxMap<String, String>,
     imp_res: Vec<Option<ImpRes>>,
     bases_res: FxMap<usize, Vec<(usize, Conf)>>,
+    /// Set when only some files are in memory (see `partial`).
+    part: Option<Part>,
 }
 
 fn parent_dir(p: &str) -> &str {
@@ -392,10 +420,29 @@ fn apply_options(cfg: &mut TsCfg, v: &serde_json::Value, dir: &str) {
 /// Re-exports followed from an import to the definition (contract rule 2).
 const MAX_HOPS: u32 = 5;
 
+/// What a name that is unique in the repo may be, by how it is used.
+const FALLBACK: [&[SymbolKind]; 5] = [
+    &[SymbolKind::Class, SymbolKind::Interface],
+    &[SymbolKind::Component, SymbolKind::Function, SymbolKind::Class],
+    &[SymbolKind::Function, SymbolKind::Class, SymbolKind::Component],
+    &[SymbolKind::Method, SymbolKind::Function],
+    &[
+        SymbolKind::Function,
+        SymbolKind::Class,
+        SymbolKind::Component,
+        SymbolKind::Method,
+        SymbolKind::Interface,
+        SymbolKind::TypeAlias,
+        SymbolKind::Enum,
+        SymbolKind::Variable,
+    ],
+];
+
 const TS_EXTS: &[&str] = &[".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
 
 impl Ctx {
-    pub(crate) fn load(conn: &Connection, root: &Path) -> Result<Ctx> {
+    /// Every file, but no symbols or imports yet.
+    fn skeleton(conn: &Connection, root: &Path) -> Result<Ctx> {
         let mut c = Ctx {
             files: Vec::new(),
             file_by_id: FxMap::default(),
@@ -422,6 +469,7 @@ impl Ctx {
             pkgs: FxMap::default(),
             imp_res: Vec::new(),
             bases_res: FxMap::default(),
+            part: None,
         };
         {
             let mut st = conn.prepare("SELECT id, path, lang, exports FROM files ORDER BY id")?;
@@ -448,112 +496,130 @@ impl Ctx {
                 c.all_paths.insert(p?);
             }
         }
-        {
-            let mut st = conn.prepare(
-                "SELECT id, file_id, kind, name, parent_id, bases, exported, start_line FROM symbols",
-            )?;
-            let rows = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                ))
-            })?;
-            let mut parents: Vec<Option<i64>> = Vec::new();
-            for row in rows {
-                let (id, fid, kind, name, parent, bases, exported, start) = row?;
-                let Some(&file) = c.file_by_id.get(&fid) else { continue };
-                let kind = kind_from_str(&kind).unwrap_or(SymbolKind::Variable);
-                let is_module = kind == SymbolKind::Module && parent.is_none();
-                let i = c.syms.len();
-                c.sym_by_id.insert(id, i);
-                if is_module {
-                    c.files[file].module_sym = i;
-                }
-                c.syms.push(SymI {
-                    id,
-                    file,
-                    kind,
-                    name,
-                    parent: None,
-                    bases: if bases.is_empty() { Vec::new() } else { bases.split('\n').map(String::from).collect() },
-                    exported: exported != 0,
-                    is_module,
-                    start,
-                });
-                parents.push(parent);
-            }
-            for (i, p) in parents.into_iter().enumerate() {
-                if let Some(p) = p.and_then(|p| c.sym_by_id.get(&p).copied()) {
-                    c.syms[i].parent = Some(p);
-                    c.members.entry(p).or_default().entry(c.syms[i].name.clone()).or_default().push(i);
-                }
-                if !c.syms[i].is_module {
-                    // Two of a kind already mean "not unique": keep the list short.
-                    let v = c.by_name.entry(c.syms[i].name.clone()).or_default();
-                    if v.iter().filter(|&&s| c.syms[s].kind == c.syms[i].kind).count() < 2 {
-                        v.push(i);
-                    }
-                }
-            }
-        }
-        {
-            let mut st = conn.prepare(
-                "SELECT id, file_id, local, module, imported, level, line, reexport, target_file_id, target_symbol_id
-                 FROM imports ORDER BY id",
-            )?;
-            let rows = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
-                    r.get::<_, Option<i64>>(9)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, fid, local, module, imported, level, line, reexport, of, os) = row?;
-                let Some(&file) = c.file_by_id.get(&fid) else { continue };
-                let i = c.imps.len();
-                // `from m import *` / `export * from` spread names; `import * as ns` binds ns.
-                if imported.as_deref() == Some("*") && matches!(local.as_str(), "" | "*") {
-                    c.stars.entry(file).or_default().push(i);
-                } else if !local.is_empty() {
-                    // (`""` is a side-effect import: it binds nothing.)
-                    if imported.is_none() {
-                        if let Some((pkg, _)) = local.split_once('.') {
-                            c.dotted.entry(file).or_default().insert(pkg.to_string());
-                        }
-                    }
-                    c.binds.entry(file).or_default().insert(local.clone(), i);
-                }
-                c.imps.push(ImpI {
-                    id,
-                    file,
-                    local,
-                    module,
-                    imported,
-                    level: level as u32,
-                    line: line as u32,
-                    reexport: reexport != 0,
-                    old_file: of,
-                    old_sym: os,
-                });
-            }
-        }
         c.build_py_modules();
         c.load_ts(&Root::new(root));
         Ok(c)
+    }
+
+    pub(crate) fn load(conn: &Connection, root: &Path) -> Result<Ctx> {
+        let mut c = Ctx::skeleton(conn, root)?;
+        c.read_symbols(conn, "", &[])?;
+        c.read_imports(conn, "", &[])?;
+        for i in 0..c.syms.len() {
+            if !c.syms[i].is_module {
+                // Two of a kind already mean "not unique": keep the list short.
+                let v = c.by_name.entry(c.syms[i].name.clone()).or_default();
+                if v.iter().filter(|&&s| c.syms[s].kind == c.syms[i].kind).count() < 2 {
+                    v.push(i);
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    /// Add the symbols `cond` picks, in id order (the first of a name is the one it means).
+    fn read_symbols(&mut self, conn: &Connection, cond: &str, args: &[i64]) -> Result<()> {
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT id, file_id, kind, name, parent_id, bases, exported, start_line FROM symbols {cond} ORDER BY id"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+        let first = self.syms.len();
+        let mut parents: Vec<Option<i64>> = Vec::new();
+        for row in rows {
+            let (id, fid, kind, name, parent, bases, exported, start) = row?;
+            let Some(&file) = self.file_by_id.get(&fid) else { continue };
+            let kind = kind_from_str(&kind).unwrap_or(SymbolKind::Variable);
+            let is_module = kind == SymbolKind::Module && parent.is_none();
+            let i = self.syms.len();
+            self.sym_by_id.insert(id, i);
+            if is_module {
+                self.files[file].module_sym = i;
+            }
+            self.syms.push(SymI {
+                id,
+                file,
+                kind,
+                name,
+                parent: None,
+                bases: if bases.is_empty() { Vec::new() } else { bases.split('\n').map(String::from).collect() },
+                exported: exported != 0,
+                is_module,
+                start,
+            });
+            parents.push(parent);
+        }
+        for (k, p) in parents.into_iter().enumerate() {
+            if let Some(p) = p.and_then(|p| self.sym_by_id.get(&p).copied()) {
+                let i = first + k;
+                self.syms[i].parent = Some(p);
+                self.members.entry(p).or_default().entry(self.syms[i].name.clone()).or_default().push(i);
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the imports `cond` picks, in id order (the last binding of a name wins).
+    fn read_imports(&mut self, conn: &Connection, cond: &str, args: &[i64]) -> Result<()> {
+        // The symbol's file is only read when the rest of the graph is not in memory.
+        let (col, join) = if self.part.is_some() {
+            ("s.file_id", "LEFT JOIN symbols s ON s.id = i.target_symbol_id")
+        } else {
+            ("NULL", "")
+        };
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT i.id, i.file_id, i.local, i.module, i.imported, i.level, i.line, i.reexport, i.target_file_id,
+                    i.target_symbol_id, i.confidence, {col} FROM imports i {join} {cond} ORDER BY i.id"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, i64>(1)?,
+                ImpI {
+                    id: r.get(0)?,
+                    file: usize::MAX,
+                    local: r.get(2)?,
+                    module: r.get(3)?,
+                    imported: r.get(4)?,
+                    level: r.get(5)?,
+                    line: r.get(6)?,
+                    reexport: r.get::<_, i64>(7)? != 0,
+                    old_file: r.get(8)?,
+                    old_sym: r.get(9)?,
+                    old_conf: r.get::<_, Option<String>>(10)?.map(|c| Conf::parse(&c)),
+                    old_sym_file: r.get(11)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (fid, mut im) = row?;
+            let Some(&file) = self.file_by_id.get(&fid) else { continue };
+            im.file = file;
+            let i = self.imps.len();
+            // `from m import *` / `export * from` spread names; `import * as ns` binds ns.
+            if im.imported.as_deref() == Some("*") && matches!(im.local.as_str(), "" | "*") {
+                self.stars.entry(file).or_default().push(i);
+            } else if !im.local.is_empty() {
+                // (`""` is a side-effect import: it binds nothing.)
+                if im.imported.is_none() {
+                    if let Some((pkg, _)) = im.local.split_once('.') {
+                        self.dotted.entry(file).or_default().insert(pkg.to_string());
+                    }
+                }
+                self.binds.entry(file).or_default().insert(im.local.clone(), i);
+            }
+            self.imps.push(im);
+        }
+        Ok(())
     }
 
     fn build_py_modules(&mut self) {
@@ -591,7 +657,7 @@ impl Ctx {
         let mut cfgs: FxMap<String, Rc2<TsCfg>> = FxMap::default();
         let mut pkgs = FxMap::default();
         // Sorted: with two candidates for one key the choice must not depend on hashing.
-        let mut all: Vec<&String> = self.all_paths.iter().collect();
+        let mut all: Vec<&String> = self.all_paths.iter().filter(|p| p.ends_with("config.json") || p.ends_with("package.json")).collect();
         all.sort_unstable();
         for p in all {
             let name = p.rsplit('/').next().unwrap_or(p);
@@ -756,6 +822,9 @@ impl Ctx {
     }
 
     fn top(&self, file: usize, name: &str) -> Option<&Vec<usize>> {
+        if !self.has(file) {
+            return None;
+        }
         let m = self.files[file].module_sym;
         if m == usize::MAX {
             return None;
@@ -816,6 +885,9 @@ impl Ctx {
     }
 
     fn module_of(&self, file: usize) -> Option<usize> {
+        if !self.has(file) {
+            return None;
+        }
         let m = self.files[file].module_sym;
         (m != usize::MAX).then_some(m)
     }
@@ -834,19 +906,25 @@ impl Ctx {
         self.imps[j].imported.as_deref() == Some("*") && matches!(self.imps[j].local.as_str(), "" | "*")
     }
 
+    /// The modules the star imports of `file` open up.
+    fn fan_out(&mut self, file: usize) {
+        let Some(js) = self.stars.get(&file) else { return };
+        let py = self.files[file].lang == Lang::Python;
+        let dedup = |keep: &dyn Fn(usize) -> bool| {
+            let mut seen = FxSet::default();
+            let t = |j: &usize| self.targets[*j].filter(|&t| t != file);
+            js.iter().filter(|j| keep(**j)).filter_map(t).filter(|t| seen.insert(*t)).collect::<Vec<usize>>()
+        };
+        let (own, open) = (dedup(&|_| true), dedup(&|j| py || self.imps[j].reexport));
+        self.own_stars.insert(file, own);
+        self.open_stars.insert(file, open);
+    }
+
     /// Everything the searches need, resolved once: import targets, star fan-out, names.
     fn prepare_lookup(&mut self) {
         self.targets = self.imps.par_iter().map(|im| self.resolve_module(im.file, &im.module, im.level)).collect();
-        for (&file, js) in &self.stars {
-            let py = self.files[file].lang == Lang::Python;
-            let dedup = |keep: &dyn Fn(usize) -> bool| {
-                let mut seen = FxSet::default();
-                let t = |j: &usize| self.targets[*j].filter(|&t| t != file);
-                js.iter().filter(|j| keep(**j)).filter_map(t).filter(|t| seen.insert(*t)).collect::<Vec<usize>>()
-            };
-            let (own, open) = (dedup(&|_| true), dedup(&|j| py || self.imps[j].reexport));
-            self.own_stars.insert(file, own);
-            self.open_stars.insert(file, open);
+        for file in self.stars.keys().copied().collect::<Vec<_>>() {
+            self.fan_out(file);
         }
         let mut known: FxSet<String> = self.by_name.keys().cloned().collect();
         known.extend(self.binds.values().flat_map(|b| b.keys().cloned()));
@@ -871,7 +949,7 @@ impl Ctx {
     /// Bindings are followed before star imports; `key` names the seeds in the cache, and
     /// `star` says they are reached by a star import.
     fn search<'a>(&'a self, key: usize, seeds: &[usize], star: bool, name: &'a str) -> Hit {
-        if !self.known.contains(name) {
+        if self.part.is_none() && !self.known.contains(name) {
             return None;
         }
         if let Some(hit) = self.cache.get(key, name) {
@@ -1015,7 +1093,7 @@ impl Ctx {
         if let Some(s) = own(cls) {
             return Some(s);
         }
-        if !self.bases_res.contains_key(&cls) || !self.by_name.contains_key(name) {
+        if !self.has_bases(cls) || (self.part.is_none() && !self.by_name.contains_key(name)) {
             return None;
         }
         // Keys past the files are free: files + files (star seeds) + symbols.
@@ -1038,6 +1116,9 @@ impl Ctx {
             hit = own(c);
             if hit.is_some() {
                 break;
+            }
+            if !self.has_bases(c) {
+                continue;
             }
             let bases = self.bases_res.get(&c).map(Vec::as_slice).unwrap_or(&[]);
             steps += bases.len() as u64;
@@ -1084,6 +1165,9 @@ impl Ctx {
     }
 
     fn unique_global(&self, name: &str, kinds: &[SymbolKind]) -> Option<usize> {
+        if let Some(p) = &self.part {
+            return p.unique(self, name, kinds);
+        }
         let v = self.by_name.get(name)?;
         let mut hit = None;
         for &s in v {
@@ -1098,8 +1182,18 @@ impl Ctx {
     }
 
     fn bind(&self, file: usize, name: &str) -> Option<ImpRes> {
-        let j = *self.binds.get(&file)?.get(name)?;
-        self.imp_res[j]
+        if !self.has(file) {
+            return None;
+        }
+        self.imported(*self.binds.get(&file)?.get(name)?)
+    }
+
+    /// What import `j` brings.
+    fn imported(&self, j: usize) -> Option<ImpRes> {
+        match &self.part {
+            None => self.imp_res[j],
+            Some(p) => p.imported(self, j),
+        }
     }
 
     /// Is `name` (or the start of a dotted name) imported from outside the repo? Then no
@@ -1115,7 +1209,7 @@ impl Ctx {
         let Some(j) = bound else { return false };
         let im = &self.imps[j];
         self.targets[j].is_none()
-            && self.imp_res[j].is_none_or(|r| r.sym.is_none())
+            && self.imported(j).is_none_or(|r| r.sym.is_none())
             && im.level == 0
             && !im.module.starts_with(['.', '/'])
             && !self.is_ts_alias(file, &im.module)
@@ -1131,24 +1225,15 @@ impl Ctx {
             })
     }
 
-    /// Rule 2 for one ref. `kinds` = acceptable kinds for the unique-name fallback.
+    /// Rule 2 for one ref.
     fn resolve_ref(&self, file: usize, from: Option<usize>, name: &str, receiver: Option<&str>, kind: &str) -> Option<(usize, Conf)> {
-        let fallback_kinds: &[SymbolKind] = match (kind, receiver.is_some()) {
-            ("instantiate", _) | ("inherits", _) => &[SymbolKind::Class, SymbolKind::Interface],
-            ("render", _) => &[SymbolKind::Component, SymbolKind::Function, SymbolKind::Class],
-            ("call", false) => &[SymbolKind::Function, SymbolKind::Class, SymbolKind::Component],
-            ("call", true) => &[SymbolKind::Method, SymbolKind::Function],
-            _ => &[
-                SymbolKind::Function,
-                SymbolKind::Class,
-                SymbolKind::Component,
-                SymbolKind::Method,
-                SymbolKind::Interface,
-                SymbolKind::TypeAlias,
-                SymbolKind::Enum,
-                SymbolKind::Variable,
-            ],
-        };
+        let fallback_kinds = FALLBACK[match (kind, receiver.is_some()) {
+            ("instantiate" | "inherits", _) => 0,
+            ("render", _) => 1,
+            ("call", false) => 2,
+            ("call", true) => 3,
+            _ => 4,
+        }];
         let Some(rcv) = receiver.filter(|r| !r.is_empty()) else {
             if let Some(r) = self.bind(file, name) {
                 if let Some(s) = r.sym {
@@ -1169,9 +1254,8 @@ impl Ctx {
             return self.unique_global(name, fallback_kinds).map(|s| (s, Conf::Name));
         };
         let segs: Vec<&str> = rcv.split('.').collect();
-        let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
-        if segs.iter().all(|s| ident(s)) {
-            if matches!(segs[0], "self" | "cls" | "this") {
+        if segs.iter().all(|s| is_ident(s)) {
+            if is_self(segs[0]) {
                 if segs.len() == 1 {
                     if let Some(c) = self.enclosing_class(from) {
                         if let Some(s) = self.member(c, name) {
@@ -1239,36 +1323,58 @@ impl Ctx {
 
     fn resolve_bases(&mut self) {
         let mut out: FxMap<usize, Vec<(usize, Conf)>> = FxMap::default();
-        for (i, s) in self.syms.iter().enumerate() {
-            if s.bases.is_empty() {
-                continue;
-            }
-            for b in &s.bases {
-                let clean: String = b
-                    .split(['[', '<', '('])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_start_matches("extends ")
-                    .trim_start_matches("implements ")
-                    .trim()
-                    .to_string();
-                if clean.is_empty() || clean.contains('=') {
-                    continue;
-                }
-                let (rcv, name) = match clean.rsplit_once('.') {
-                    Some((r, n)) => (Some(r), n),
-                    None => (None, clean.as_str()),
-                };
-                if let Some((t, c)) = self.resolve_ref(s.file, s.parent, name, rcv, "inherits") {
-                    if t != i {
-                        out.entry(i).or_default().push((t, c));
-                    }
-                }
+        for i in (0..self.syms.len()).filter(|&i| !self.syms[i].bases.is_empty()) {
+            let found = self.bases_of(i);
+            if !found.is_empty() {
+                out.insert(i, found);
             }
         }
         self.bases_res = out;
     }
+
+    /// What tsconfigs and package.json files say, in short.
+    fn ts_print(&self) -> String {
+        let mut all: Vec<String> = self.ts_cfgs.iter().map(|(d, c)| format!("{d}\0{c:?}")).collect();
+        all.extend(self.pkgs.iter().map(|(n, d)| format!("{n}\0{d}")));
+        all.sort_unstable();
+        crate::store::sha1_hex(all.join("\n").as_bytes())
+    }
+
+    fn count_work(&self, st: &mut Stats) {
+        st.lookup_steps = self.work.lookup.load(Relaxed);
+        st.member_steps = self.work.member.load(Relaxed);
+        st.tsconfig_reads = self.work.tsconfig;
+        st.lookups_truncated = self.work.truncated.load(Relaxed);
+    }
+
+    /// The base classes written on class `i`, in order. No inherited names are searched here.
+    fn bases_of(&self, i: usize) -> Vec<(usize, Conf)> {
+        let s = &self.syms[i];
+        let hits = s.bases.iter().filter_map(|b| {
+            let clean = base_name(b)?;
+            let (rcv, name) = match clean.rsplit_once('.') {
+                Some((r, n)) => (Some(r), n),
+                None => (None, clean),
+            };
+            self.resolve_ref(s.file, s.parent, name, rcv, "inherits")
+        });
+        hits.filter(|h| h.0 != i).collect()
+    }
+}
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+fn is_self(s: &str) -> bool {
+    matches!(s, "self" | "cls" | "this")
+}
+
+/// The dotted name in a base as written: `Generic[T]` -> `Generic`. `None`: not a base.
+fn base_name(b: &str) -> Option<&str> {
+    let clean = b.split(['[', '<', '(']).next().unwrap_or("").trim();
+    let clean = clean.trim_start_matches("extends ").trim_start_matches("implements ").trim();
+    (!clean.is_empty() && !clean.contains('=')).then_some(clean)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1306,46 +1412,71 @@ fn static_conf(s: &str) -> &'static str {
     }
 }
 
-/// Replace the edges of `kind` (global passes) with `new`, writing only the difference.
-/// Returns the file ids whose edges changed.
-fn diff_kind(tx: &Transaction, kind: &str, new: Vec<EdgeRow>, st: &mut Stats) -> Result<FxSet<i64>> {
-    let mut old: FxMap<EdgeRow, Vec<i64>> = FxMap::default();
-    {
-        let mut q = tx.prepare_cached("SELECT rowid, src_id, dst_id, line, confidence, file_id FROM edges WHERE kind=?1")?;
-        let rows = q.query_map([kind], |r| {
+impl EdgeRow {
+    fn insert(&self, tx: &Transaction, st: &mut Stats) -> Result<()> {
+        st.edges_inserted += 1;
+        tx.prepare_cached(
+            "INSERT INTO edges(src_id,dst_id,kind,line,confidence,file_id,ref_id) VALUES(?1,?2,?3,?4,?5,?6,NULL)",
+        )?
+        .execute(params![self.src, self.dst, self.kind, self.line, self.conf, self.file_id])?;
+        Ok(())
+    }
+
+    /// Delete ONE edge like this: a file may import a symbol twice on a line.
+    fn delete(&self, tx: &Transaction, st: &mut Stats) -> Result<()> {
+        st.edges_deleted += tx
+            .prepare_cached(
+                "DELETE FROM edges WHERE rowid = (SELECT rowid FROM edges WHERE src_id=?1 AND dst_id=?2 AND kind=?3
+                 AND line=?4 AND confidence=?5 AND file_id=?6 LIMIT 1)",
+            )?
+            .execute(params![self.src, self.dst, self.kind, self.line, self.conf, self.file_id])? as u64;
+        Ok(())
+    }
+
+    fn read(tx: &Transaction, cond: &str, arg: &dyn rusqlite::ToSql) -> Result<Vec<(i64, EdgeRow)>> {
+        let mut q = tx.prepare_cached(&format!("SELECT rowid, src_id, dst_id, kind, line, confidence, file_id FROM edges WHERE {cond}"))?;
+        let rows = q.query_map([arg], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
+                r.get(0)?,
+                EdgeRow {
+                    src: r.get(1)?,
+                    dst: r.get(2)?,
+                    kind: static_kind(r.get_ref(3)?.as_str()?),
+                    line: r.get(4)?,
+                    conf: static_conf(r.get_ref(5)?.as_str()?),
+                    file_id: r.get(6)?,
+                },
             ))
         })?;
-        for row in rows {
-            let (rowid, src, dst, line, conf, file_id) = row?;
-            let e = EdgeRow { src, dst, kind: static_kind(kind), line, conf: static_conf(&conf), file_id };
-            old.entry(e).or_default().push(rowid);
-        }
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn of_kind(tx: &Transaction, kind: &str) -> Result<Vec<(i64, EdgeRow)>> {
+        EdgeRow::read(tx, "kind = ?1", &kind)
+    }
+
+    /// The edges to the bases of a class.
+    fn of_class(tx: &Transaction, id: i64) -> Result<Vec<(i64, EdgeRow)>> {
+        EdgeRow::read(tx, "src_id = ?1 AND kind = 'inherits'", &id)
+    }
+}
+
+/// Replace the edges `old` with `new`, writing only the difference. Returns the file ids
+/// whose edges changed.
+fn diff_edges(tx: &Transaction, old: Vec<(i64, EdgeRow)>, new: Vec<EdgeRow>, st: &mut Stats) -> Result<FxSet<i64>> {
+    let mut left: FxMap<EdgeRow, Vec<i64>> = FxMap::default();
+    for (rowid, e) in old {
+        left.entry(e).or_default().push(rowid);
     }
     let mut touched = FxSet::default();
-    let mut ins = tx.prepare_cached(
-        "INSERT INTO edges(src_id,dst_id,kind,line,confidence,file_id,ref_id) VALUES(?1,?2,?3,?4,?5,?6,NULL)",
-    )?;
     for e in new {
-        match old.get_mut(&e) {
-            Some(v) if !v.is_empty() => {
-                v.pop();
-            }
-            _ => {
-                ins.execute(params![e.src, e.dst, e.kind, e.line, e.conf, e.file_id])?;
-                touched.insert(e.file_id);
-                st.edges_inserted += 1;
-            }
+        if left.get_mut(&e).and_then(Vec::pop).is_none() {
+            e.insert(tx, st)?;
+            touched.insert(e.file_id);
         }
     }
     let mut del = tx.prepare_cached("DELETE FROM edges WHERE rowid=?1")?;
-    for (e, rows) in old {
+    for (e, rows) in left {
         for r in rows {
             del.execute([r])?;
             touched.insert(e.file_id);
@@ -1366,95 +1497,35 @@ struct RefRow {
     old: Option<(i64, i64, String)>, // (edge rowid, dst, conf)
 }
 
-pub fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<Stats> {
-    let mut st = Stats::default();
-    let trace = crate::fresh::tracer("resolve");
-    let mut c = Ctx::load(tx, root)?;
-    trace("load");
-    c.resolve_all_imports();
-    trace("imports");
-    c.resolve_bases();
-    trace("bases");
-
-    // --- imports: target columns + `imports` edges.
-    let mut dirty: FxSet<i64> = change.changed_files.iter().copied().collect();
-    let mut imp_edges = Vec::new();
-    let mut names = change.names.clone();
-    let mut barrels: FxSet<usize> = change.barrels.iter().filter_map(|id| c.file_by_id.get(id).copied()).collect();
-    {
-        let mut up = tx.prepare_cached("UPDATE imports SET target_file_id=?2, target_symbol_id=?3 WHERE id=?1")?;
-        for (i, im) in c.imps.iter().enumerate() {
-            st.imports_total += 1;
-            let r = c.imp_res[i];
-            let tf = r.and_then(|r| r.file).map(|f| c.files[f].id);
-            let ts = r.and_then(|r| r.sym).map(|s| c.syms[s].id);
-            if tf.is_some() {
-                st.imports_resolved += 1;
-            }
-            if tf != im.old_file || ts != im.old_sym {
-                up.execute(params![im.id, tf, ts])?;
-                dirty.insert(c.files[im.file].id);
-                if c.is_star(i) {
-                    barrels.insert(im.file);
-                } else {
-                    names.insert(im.local.clone());
-                }
-            }
-            if let (Some(r), Some(s)) = (r, r.and_then(|r| r.sym)) {
-                let ms = c.files[im.file].module_sym;
-                if ms != usize::MAX {
-                    imp_edges.push(EdgeRow {
-                        src: c.syms[ms].id,
-                        dst: c.syms[s].id,
-                        kind: "imports",
-                        line: im.line as i64,
-                        conf: r.conf.as_str(),
-                        file_id: c.files[im.file].id,
-                    });
-                }
-            }
-        }
-    }
-    trace("import targets");
-    dirty.extend(diff_kind(tx, "imports", imp_edges, &mut st)?);
-    trace("import edges");
-
-    // --- inherits.
-    let mut inh = Vec::new();
-    for (&cls, bases) in &c.bases_res {
-        for &(b, conf) in bases {
-            inh.push(EdgeRow {
-                src: c.syms[cls].id,
-                dst: c.syms[b].id,
-                kind: "inherits",
-                line: c.syms[cls].start,
-                conf: conf.as_str(),
-                file_id: c.files[c.syms[cls].file].id,
-            });
-        }
-    }
-    dirty.extend(diff_kind(tx, "inherits", inh, &mut st)?);
-
-    // --- http routes (rule 3).
-    let http = http_pass(tx, &c, &mut st)?;
-    diff_kind(tx, "http", http, &mut st)?;
-    trace("http");
-
-    // --- refs: only those whose resolution may have changed.
-    if !change.full {
-        dirty.extend(c.see_through(barrels).into_iter().map(|f| c.files[f].id));
-    }
-    let refs = load_refs(tx, change.full, &names, &dirty)?;
-    st.refs_considered = refs.len() as u64;
-    trace("load refs");
-    let resolved: Vec<Option<(i64, Conf)>> = refs
-        .par_iter()
-        .map(|r| {
-            let file = *c.file_by_id.get(&r.file_id)?;
-            let from = c.sym_by_id.get(&r.from).copied();
-            c.resolve_ref(file, from, &r.name, r.receiver.as_deref(), &r.kind).map(|(s, conf)| (c.syms[s].id, conf))
+impl RefRow {
+    fn read(r: &rusqlite::Row) -> rusqlite::Result<RefRow> {
+        let rowid: Option<i64> = r.get(7)?;
+        Ok(RefRow {
+            id: r.get(0)?,
+            file_id: r.get(1)?,
+            from: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            kind: r.get(3)?,
+            name: r.get(4)?,
+            receiver: r.get(5)?,
+            line: r.get(6)?,
+            old: match rowid {
+                Some(rid) => Some((rid, r.get(8)?, r.get(9)?)),
+                None => None,
+            },
         })
-        .collect();
+    }
+
+    fn resolve(&self, c: &Ctx) -> Option<(i64, Conf)> {
+        let file = *c.file_by_id.get(&self.file_id)?;
+        let from = c.sym_by_id.get(&self.from).copied();
+        c.resolve_ref(file, from, &self.name, self.receiver.as_deref(), &self.kind).map(|(s, conf)| (c.syms[s].id, conf))
+    }
+}
+
+/// Write what the refs resolve to now, where it is not what they had.
+fn write_refs(tx: &Transaction, refs: &[RefRow], resolved: Vec<Option<(i64, Conf)>>, st: &mut Stats) -> Result<()> {
+    #[cfg(test)]
+    crate::guard::fail::resolve_point();
     let mut ins = tx.prepare_cached(
         "INSERT INTO edges(src_id,dst_id,kind,line,confidence,file_id,ref_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
     )?;
@@ -1478,66 +1549,141 @@ pub fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<Stats> {
             st.edges_inserted += 1;
         }
     }
+    Ok(())
+}
+
+fn set_import(tx: &Transaction, id: i64, file: Option<i64>, sym: Option<i64>, conf: Option<Conf>) -> Result<()> {
+    tx.prepare_cached("UPDATE imports SET target_file_id=?2, target_symbol_id=?3, confidence=?4 WHERE id=?1")?
+        .execute(params![id, file, sym, conf.map(Conf::as_str)])?;
+    Ok(())
+}
+
+/// Resolve what `change` may have altered: in parts when that is enough, else with the whole
+/// graph in memory.
+pub fn run(tx: &Transaction, change: &Change, root: &Path) -> Result<Stats> {
+    let mut st = Stats::default();
+    if !change.full {
+        match partial::run(tx, change, root)? {
+            Ok(st) => return Ok(st),
+            Err(why) => st.whole_because = Some(why),
+        }
+    }
+    let trace = crate::fresh::tracer("resolve");
+    let mut c = Ctx::load(tx, root)?;
+    trace("load");
+    c.resolve_all_imports();
+    trace("imports");
+    c.resolve_bases();
+    trace("bases");
+
+    // --- imports: target columns + `imports` edges.
+    let mut dirty: FxSet<i64> = change.changed_files.iter().copied().collect();
+    let mut imp_edges = Vec::new();
+    let mut names: FxSet<String> = change.names.iter().cloned().collect();
+    let mut barrels: FxSet<usize> = change.barrels.iter().filter_map(|id| c.file_by_id.get(id).copied()).collect();
+    for (i, im) in c.imps.iter().enumerate() {
+        st.imports_total += 1;
+        let r = c.imp_res[i];
+        let tf = r.and_then(|r| r.file).map(|f| c.files[f].id);
+        let ts = r.and_then(|r| r.sym).map(|s| c.syms[s].id);
+        let conf = r.filter(|r| r.sym.is_some()).map(|r| r.conf);
+        if tf.is_some() {
+            st.imports_resolved += 1;
+        }
+        if (tf, ts, conf) != (im.old_file, im.old_sym, im.old_conf) {
+            set_import(tx, im.id, tf, ts, conf)?;
+            dirty.insert(c.files[im.file].id);
+            if c.is_star(i) {
+                barrels.insert(im.file);
+            } else {
+                names.insert(im.local.clone());
+            }
+        }
+        if let (Some(r), Some(s)) = (r, r.and_then(|r| r.sym)) {
+            let ms = c.files[im.file].module_sym;
+            if ms != usize::MAX {
+                imp_edges.push(EdgeRow {
+                    src: c.syms[ms].id,
+                    dst: c.syms[s].id,
+                    kind: "imports",
+                    line: im.line as i64,
+                    conf: r.conf.as_str(),
+                    file_id: c.files[im.file].id,
+                });
+            }
+        }
+    }
+    trace("import targets");
+    dirty.extend(diff_edges(tx, EdgeRow::of_kind(tx, "imports")?, imp_edges, &mut st)?);
+    trace("import edges");
+
+    // --- inherits.
+    let mut inh = Vec::new();
+    for (&cls, bases) in &c.bases_res {
+        for &(b, conf) in bases {
+            inh.push(EdgeRow {
+                src: c.syms[cls].id,
+                dst: c.syms[b].id,
+                kind: "inherits",
+                line: c.syms[cls].start,
+                conf: conf.as_str(),
+                file_id: c.files[c.syms[cls].file].id,
+            });
+        }
+    }
+    let old = EdgeRow::of_kind(tx, "inherits")?;
+    if !change.full {
+        names.extend(partial::inherited_names(tx, &c, change, &old, &inh, &names)?);
+    }
+    dirty.extend(diff_edges(tx, old, inh, &mut st)?);
+
+    // --- http routes (rule 3).
+    HttpRows::read(tx, &c)?.join(&c).write(tx, &mut st)?;
+    trace("http");
+
+    // --- refs: only those whose resolution may have changed.
+    if !change.full {
+        dirty.extend(c.see_through(barrels).into_iter().map(|f| c.files[f].id));
+    }
+    let refs = load_refs(tx, change, &names, &dirty)?;
+    st.refs_considered = refs.len() as u64;
+    trace("load refs");
+    let resolved: Vec<Option<(i64, Conf)>> = refs.par_iter().map(|r| r.resolve(&c)).collect();
+    write_refs(tx, &refs, resolved, &mut st)?;
     trace("refs");
-    st.lookup_steps = c.work.lookup.load(Relaxed);
-    st.member_steps = c.work.member.load(Relaxed);
-    st.tsconfig_reads = c.work.tsconfig;
-    st.lookups_truncated = c.work.truncated.load(Relaxed);
+    c.count_work(&mut st);
     crate::store::set_meta(tx, "http_truncated", &st.http_truncated.to_string())?;
     crate::store::set_meta(tx, "lookups_truncated", &st.lookups_truncated.to_string())?;
+    crate::store::set_meta(tx, "ts_config", &c.ts_print())?;
     Ok(st)
 }
 
-fn load_refs(tx: &Transaction, full: bool, names: &HashSet<String>, dirty: &FxSet<i64>) -> Result<Vec<RefRow>> {
-    let map = |r: &rusqlite::Row| -> rusqlite::Result<RefRow> {
-        let rowid: Option<i64> = r.get(7)?;
-        Ok(RefRow {
-            id: r.get(0)?,
-            file_id: r.get(1)?,
-            from: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-            kind: r.get(3)?,
-            name: r.get(4)?,
-            receiver: r.get(5)?,
-            line: r.get(6)?,
-            old: match rowid {
-                Some(rid) => Some((rid, r.get(8)?, r.get(9)?)),
-                None => None,
-            },
-        })
-    };
-    const COLS: &str = "SELECT r.id, r.file_id, r.from_symbol_id, r.kind, r.name, r.receiver, r.line,
-                        e.rowid, e.dst_id, e.confidence FROM refs r LEFT JOIN edges e ON e.ref_id = r.id";
+fn load_refs(tx: &Transaction, change: &Change, names: &FxSet<String>, dirty: &FxSet<i64>) -> Result<Vec<RefRow>> {
     let mut out = Vec::new();
-    if full {
+    if change.full {
         // No ref has an edge yet: skip the join.
         let mut q = tx.prepare(
             "SELECT id, file_id, from_symbol_id, kind, name, receiver, line, NULL, NULL, NULL FROM refs",
         )?;
-        for row in q.query_map([], map)? {
+        for row in q.query_map([], RefRow::read)? {
             out.push(row?);
         }
         return Ok(out);
     }
-    tx.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS tmp_names(name TEXT PRIMARY KEY);
-         CREATE TEMP TABLE IF NOT EXISTS tmp_files(id INTEGER PRIMARY KEY);
-         DELETE FROM tmp_names; DELETE FROM tmp_files;",
-    )?;
-    {
-        let mut a = tx.prepare_cached("INSERT OR IGNORE INTO tmp_names(name) VALUES(?1)")?;
-        for n in names {
-            a.execute([n])?;
-        }
-        let mut b = tx.prepare_cached("INSERT OR IGNORE INTO tmp_files(id) VALUES(?1)")?;
-        for f in dirty {
-            b.execute([f])?;
-        }
-    }
-    let sql = format!(
-        "{COLS} WHERE r.file_id IN (SELECT id FROM tmp_files) OR r.name IN (SELECT name FROM tmp_names)"
-    );
-    let mut q = tx.prepare(&sql)?;
-    for row in q.query_map([], map)? {
+    partial::fill(tx, "part_names", names)?;
+    partial::fill(tx, "part_files", dirty)?;
+    partial::fill(tx, "part_dotted", partial::dotted_receivers(tx, |r| partial::mentions(names, r))?)?;
+    // A module that appears or goes may be what a plain receiver (`pkg.f()`) means.
+    let modules: FxSet<&str> = change.moved.iter().flat_map(|p| p.split('/')).map(|s| s.split('.').next().unwrap_or(s)).collect();
+    let plain = if modules.is_empty() { "" } else { "OR r.receiver IN (SELECT v FROM part_modules)" };
+    partial::fill(tx, "part_modules", modules)?;
+    let mut q = tx.prepare(&format!(
+        "SELECT r.id, r.file_id, r.from_symbol_id, r.kind, r.name, r.receiver, r.line, e.rowid, e.dst_id, e.confidence
+         FROM refs r LEFT JOIN edges e ON e.ref_id = r.id
+         WHERE r.file_id IN (SELECT v FROM part_files) OR r.name IN (SELECT v FROM part_names)
+            OR (instr(r.receiver, '.') > 0 AND r.receiver IN (SELECT v FROM part_dotted)) {plain}"
+    ))?;
+    for row in q.query_map([], RefRow::read)? {
         out.push(row?);
     }
     Ok(out)
@@ -1559,143 +1705,180 @@ pub fn method_ok(a: &str, b: &str) -> bool {
     a == b || a == "ANY" || b == "ANY"
 }
 
-/// Routers, prefixes (transitive), normalisation, call -> serve joining.
-fn http_pass(tx: &Transaction, c: &Ctx, st: &mut Stats) -> Result<Vec<EdgeRow>> {
-    let mut routes: Vec<RouteRow> = Vec::new();
-    {
-        let mut q = tx.prepare("SELECT id, file_id, side, method, path_raw, symbol_id, router, prefix_hint, line FROM routes")?;
+/// Routes and router wiring as stored: `(file, router, included into, prefix)`.
+struct HttpRows {
+    routes: Vec<RouteRow>,
+    routers: Vec<(usize, String, Option<String>, Option<String>)>,
+}
+
+/// What joining them gives. Nothing is written until `write`.
+#[derive(Default)]
+struct HttpOut {
+    edges: Vec<EdgeRow>,
+    paths: Vec<(i64, String)>,
+    truncated: Vec<i64>,
+    serve_routes: u64,
+    calls_cut: u64,
+    mount_steps: u64,
+}
+
+impl HttpRows {
+    fn read(tx: &Transaction, c: &Ctx) -> Result<HttpRows> {
+        let mut out = HttpRows { routes: Vec::new(), routers: Vec::new() };
+        let mut q = tx.prepare_cached("SELECT id, file_id, side, method, path_raw, symbol_id, router, prefix_hint, line FROM routes")?;
         let rows = q.query_map([], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, i64>(8)?,
+                RouteRow {
+                    id: r.get(0)?,
+                    file: usize::MAX,
+                    side: r.get(2)?,
+                    method: r.get(3)?,
+                    path_raw: r.get(4)?,
+                    symbol: r.get(5)?,
+                    router: r.get(6)?,
+                    prefix_hint: r.get(7)?,
+                    line: r.get(8)?,
+                },
             ))
         })?;
         for row in rows {
-            let (id, fid, side, method, path_raw, symbol, router, prefix_hint, line) = row?;
-            let Some(&file) = c.file_by_id.get(&fid) else { continue };
-            routes.push(RouteRow { id, file, side, method, path_raw, symbol, router, prefix_hint, line });
+            let (fid, route) = row?;
+            if let Some(&file) = c.file_by_id.get(&fid) {
+                out.routes.push(RouteRow { file, ..route });
+            }
         }
-    }
-    // Router graph: node = (file, local name).
-    let mut defs: FxMap<(usize, String), Option<String>> = FxMap::default();
-    let mut includes: Includes = FxMap::default();
-    {
-        let mut q = tx.prepare("SELECT file_id, router, included_into, prefix FROM routers")?;
-        let rows = q.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
-        })?;
-        let mut incl_raw = Vec::new();
-        let mut seen_includes = FxSet::default();
+        let mut q = tx.prepare_cached("SELECT file_id, router, included_into, prefix FROM routers ORDER BY rowid")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         for row in rows {
             let (fid, router, into, prefix) = row?;
-            let Some(&file) = c.file_by_id.get(&fid) else { continue };
-            match into {
-                None => {
-                    defs.insert((file, router), prefix);
-                }
-                Some(parent) => incl_raw.push((file, router, parent, prefix)),
+            if let Some(&file) = c.file_by_id.get(&fid) {
+                out.routers.push((file, router, into, prefix));
             }
         }
-        for (file, router, parent, prefix) in incl_raw {
-            let child = router_node(c, file, &router, &defs);
-            let par = router_node(c, file, &parent, &defs);
+        Ok(out)
+    }
+
+    /// The files whose imports say what a router expression names.
+    fn routed_files(&self) -> std::collections::BTreeSet<usize> {
+        let served = self.routes.iter().filter(|r| r.side == "serve" && r.router.is_some()).map(|r| r.file);
+        self.routers.iter().map(|r| r.0).chain(served).collect()
+    }
+
+    /// Routers, prefixes (transitive), normalisation, call -> serve joining.
+    fn join(&self, c: &Ctx) -> HttpOut {
+        let mut out = HttpOut::default();
+        let routes = &self.routes;
+        // Router graph: node = (file, local name).
+        let mut defs: FxMap<(usize, String), Option<String>> = FxMap::default();
+        for (file, router, into, prefix) in &self.routers {
+            if into.is_none() {
+                defs.insert((*file, router.clone()), prefix.clone());
+            }
+        }
+        let mut includes: Includes = FxMap::default();
+        let mut seen_includes = FxSet::default();
+        for (file, router, into, prefix) in &self.routers {
+            let Some(parent) = into else { continue };
+            let child = router_node(c, *file, router, &defs);
+            let par = router_node(c, *file, parent, &defs);
             if seen_includes.insert((child.clone(), par.clone(), prefix.clone())) {
-                includes.entry(child).or_default().push((par, prefix));
+                includes.entry(child).or_default().push((par, prefix.clone()));
             }
         }
-    }
-    let def_prefix = |n: &(usize, String)| defs.get(n).cloned().flatten();
-    let mounted = mounts::compute(&includes, &def_prefix, &mut st.mount_steps);
-    let mut truncated: Vec<i64> = Vec::new();
-    let mut serve: Vec<(usize, Vec<String>)> = Vec::new();
-    let mut calls: Vec<(usize, String)> = Vec::new();
-    let mut paths_rows: Vec<(i64, String)> = Vec::new();
-    for (i, r) in routes.iter().enumerate() {
-        if r.side == "serve" {
-            let full: Vec<String> = match &r.router {
-                Some(rt) => {
-                    let node = router_node(c, r.file, rt, &defs);
-                    let own = defs.get(&node).cloned().flatten().or_else(|| r.prefix_hint.clone()).unwrap_or_default();
-                    let own_path = |m: &str| normalize_path(&format!("{m}/{own}/{}", r.path_raw));
-                    let mut v: Vec<String> = match mounted.get(&node) {
-                        Some(m) => {
-                            if m.truncated {
-                                truncated.push(r.id);
+        let def_prefix = |n: &(usize, String)| defs.get(n).cloned().flatten();
+        let mounted = mounts::compute(&includes, &def_prefix, &mut out.mount_steps);
+        let mut serve: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut calls: Vec<(usize, String)> = Vec::new();
+        for (i, r) in routes.iter().enumerate() {
+            if r.side == "serve" {
+                let full: Vec<String> = match &r.router {
+                    Some(rt) => {
+                        let node = router_node(c, r.file, rt, &defs);
+                        let own = defs.get(&node).cloned().flatten().or_else(|| r.prefix_hint.clone()).unwrap_or_default();
+                        let own_path = |m: &str| normalize_path(&format!("{m}/{own}/{}", r.path_raw));
+                        let mut v: Vec<String> = match mounted.get(&node) {
+                            Some(m) => {
+                                if m.truncated {
+                                    out.truncated.push(r.id);
+                                }
+                                m.paths.iter().map(|m| own_path(m)).collect()
                             }
-                            m.paths.iter().map(|m| own_path(m)).collect()
-                        }
-                        None => vec![own_path("")], // included nowhere: a root of its own
-                    };
-                    v.sort();
-                    v.dedup();
-                    v
+                            None => vec![own_path("")], // included nowhere: a root of its own
+                        };
+                        v.sort();
+                        v.dedup();
+                        v
+                    }
+                    None => vec![normalize_path(&format!("{}/{}", r.prefix_hint.clone().unwrap_or_default(), r.path_raw))],
+                };
+                for p in &full {
+                    out.paths.push((r.id, p.clone()));
                 }
-                None => vec![normalize_path(&format!("{}/{}", r.prefix_hint.clone().unwrap_or_default(), r.path_raw))],
-            };
-            for p in &full {
-                paths_rows.push((r.id, p.clone()));
+                serve.push((i, full));
+                out.serve_routes += 1;
+            } else {
+                let p = normalize_path(&r.path_raw);
+                out.paths.push((r.id, p.clone()));
+                calls.push((i, p));
             }
-            serve.push((i, full));
-            st.serve_routes += 1;
-        } else {
-            let p = normalize_path(&r.path_raw);
-            paths_rows.push((r.id, p.clone()));
-            calls.push((i, p));
         }
+        let mut index = ServeIndex::default();
+        for (i, ps) in &serve {
+            ps.iter().for_each(|p| index.add(*i, p));
+        }
+        let mut seen: FxSet<(i64, i64)> = FxSet::default();
+        // One edge per (caller, handler), at its first call: the row order of an update differs.
+        calls.sort_by(|(a, p), (b, q)| (routes[*a].symbol, routes[*a].line, p).cmp(&(routes[*b].symbol, routes[*b].line, q)));
+        for (ci, cp) in &calls {
+            let call = &routes[*ci];
+            let Some(src) = call.symbol else { continue };
+            let (hits, cut) = index.find(cp, &|s| method_ok(&routes[s].method, &call.method));
+            out.calls_cut += u64::from(cut);
+            for (si, conf) in hits {
+                let Some(dst) = routes[si].symbol else { continue };
+                if seen.insert((src, dst)) {
+                    out.edges.push(EdgeRow { src, dst, kind: "http", line: call.line, conf: conf.as_str(), file_id: c.files[call.file].id });
+                }
+            }
+        }
+        out
     }
-    st.routes_truncated = truncated.len() as u64;
-    tx.execute("UPDATE routes SET truncated = 0 WHERE truncated != 0", [])?;
-    {
+}
+
+impl HttpOut {
+    fn write(self, tx: &Transaction, st: &mut Stats) -> Result<()> {
+        st.serve_routes = self.serve_routes;
+        st.routes_truncated = self.truncated.len() as u64;
+        st.http_truncated = self.calls_cut;
+        st.http_edges = self.edges.len() as u64;
+        st.mount_steps = self.mount_steps;
+        tx.execute("UPDATE routes SET truncated = 0 WHERE truncated != 0", [])?;
         let mut up = tx.prepare_cached("UPDATE routes SET truncated = 1 WHERE id = ?1")?;
-        for id in &truncated {
+        for id in &self.truncated {
             up.execute([id])?;
         }
-    }
-    tx.execute("DELETE FROM route_paths", [])?;
-    #[cfg(test)]
-    crate::guard::fail::resolve_point();
-    {
-        let mut ins = tx.prepare_cached("INSERT INTO route_paths(route_id, path_norm) VALUES(?1,?2)")?;
-        for (id, p) in &paths_rows {
-            ins.execute(params![id, p])?;
-        }
-    }
-    let mut index = ServeIndex::default();
-    for (i, ps) in &serve {
-        ps.iter().for_each(|p| index.add(*i, p));
-    }
-    let mut edges = Vec::new();
-    let mut seen: FxSet<(i64, i64)> = FxSet::default();
-    // One edge per (caller, handler), at its first call: the row order of an update differs.
-    calls.sort_by(|(a, p), (b, q)| (routes[*a].symbol, routes[*a].line, p).cmp(&(routes[*b].symbol, routes[*b].line, q)));
-    for (ci, cp) in &calls {
-        let call = &routes[*ci];
-        let Some(src) = call.symbol else { continue };
-        let (hits, cut) = index.find(cp, &|s| method_ok(&routes[s].method, &call.method));
-        st.http_truncated += u64::from(cut);
-        for (si, conf) in hits {
-            let Some(dst) = routes[si].symbol else { continue };
-            if seen.insert((src, dst)) {
-                edges.push(EdgeRow {
-                    src,
-                    dst,
-                    kind: "http",
-                    line: call.line,
-                    conf: conf.as_str(),
-                    file_id: c.files[call.file].id,
-                });
-                st.http_edges += 1;
+        let mut old: FxMap<(i64, String), Vec<i64>> = FxMap::default();
+        {
+            let mut q = tx.prepare_cached("SELECT rowid, route_id, path_norm FROM route_paths")?;
+            for row in q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+                let (rowid, id, path): (i64, i64, String) = row?;
+                old.entry((id, path)).or_default().push(rowid);
             }
         }
+        let mut ins = tx.prepare_cached("INSERT INTO route_paths(route_id, path_norm) VALUES(?1,?2)")?;
+        for key in self.paths {
+            if old.get_mut(&key).and_then(Vec::pop).is_none() {
+                ins.execute(params![key.0, key.1])?;
+            }
+        }
+        let mut del = tx.prepare_cached("DELETE FROM route_paths WHERE rowid = ?1")?;
+        for rowid in old.into_values().flatten() {
+            del.execute([rowid])?;
+        }
+        diff_edges(tx, EdgeRow::of_kind(tx, "http")?, self.edges, st)?;
+        Ok(())
     }
-    Ok(edges)
 }
 
 /// The router node a written router expression names, as seen from `file`.
@@ -1712,11 +1895,12 @@ fn router_node(c: &Ctx, file: usize, expr: &str, defs: &FxMap<(usize, String), O
     if defs.contains_key(&(file, expr.to_string())) {
         return (file, expr.to_string());
     }
-    if let Some(j) = c.binds.get(&file).and_then(|b| b.get(expr)) {
+    if let Some(j) = c.binds.get(&file).filter(|_| c.has(file)).and_then(|b| b.get(expr)) {
         let im = &c.imps[*j];
-        if let Some(tf) = c.imp_res[*j].and_then(|r| r.file) {
+        let res = c.imported(*j);
+        if let Some(tf) = res.and_then(|r| r.file) {
             let name = im.imported.clone().unwrap_or_else(|| expr.to_string());
-            if let Some(s) = c.imp_res[*j].and_then(|r| r.sym) {
+            if let Some(s) = res.and_then(|r| r.sym) {
                 if c.syms[s].is_module {
                     return (c.syms[s].file, "router".to_string());
                 }

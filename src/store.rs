@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Store {
@@ -34,17 +34,21 @@ CREATE TABLE IF NOT EXISTS symbols(
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS symbols_qualname ON symbols(qualname);
 CREATE INDEX IF NOT EXISTS symbols_file ON symbols(file_id);
+CREATE INDEX IF NOT EXISTS symbols_bases ON symbols(file_id, bases) WHERE bases <> '';
 CREATE TABLE IF NOT EXISTS imports(
   id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, local TEXT NOT NULL, module TEXT NOT NULL,
   imported TEXT, level INTEGER NOT NULL, line INTEGER NOT NULL, reexport INTEGER NOT NULL,
-  target_file_id INTEGER, target_symbol_id INTEGER);
+  target_file_id INTEGER, target_symbol_id INTEGER, confidence TEXT);
 CREATE INDEX IF NOT EXISTS imports_file ON imports(file_id);
 CREATE INDEX IF NOT EXISTS imports_target ON imports(target_file_id);
+CREATE INDEX IF NOT EXISTS imports_imported ON imports(imported);
+CREATE INDEX IF NOT EXISTS imports_module ON imports(module);
 CREATE TABLE IF NOT EXISTS refs(
   id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, from_symbol_id INTEGER, kind TEXT NOT NULL,
   name TEXT NOT NULL, receiver TEXT, line INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS refs_file ON refs(file_id);
-CREATE INDEX IF NOT EXISTS refs_name ON refs(name);
+CREATE INDEX IF NOT EXISTS refs_name ON refs(name, receiver, file_id);
+CREATE INDEX IF NOT EXISTS refs_dotted ON refs(receiver, file_id) WHERE instr(receiver, '.') > 0;
 CREATE TABLE IF NOT EXISTS edges(
   src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL, kind TEXT NOT NULL, line INTEGER NOT NULL,
   confidence TEXT NOT NULL, file_id INTEGER NOT NULL, ref_id INTEGER);

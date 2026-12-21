@@ -126,7 +126,7 @@ mod tests {
         git(dir.path(), &["init", "-q", "-b", "main"]);
         let write = |s: &str| std::fs::write(dir.path().join("a.py"), s).unwrap();
         write("def load():\n    pass\n\ndef use():\n    load()\n");
-        let db = dir.path().join(".git/aigraph/index.db");
+        let db = dir.path().join(format!(".git/aigraph/index-{}.db", crate::store::SCHEMA_VERSION));
         let opts = Opts { dir: dir.path().to_path_buf(), ..Default::default() };
         let status = || run_guarded(&opts, &Cmd::Status).unwrap();
         run_guarded(&opts, &Cmd::Index { full: true }).unwrap();

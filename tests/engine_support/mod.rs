@@ -155,7 +155,7 @@ impl TestRepo {
         Opts { dir: self.root().to_path_buf(), db: None, org: None, no_update: false, extractors: Extractors(fake) }
     }
     pub fn db(&self) -> PathBuf {
-        self.root().join(".git").join("aigraph").join("index.db")
+        self.root().join(".git").join("aigraph").join(format!("index-{}.db", aigraph::store::SCHEMA_VERSION))
     }
     pub fn run(&self, cmd: Cmd) -> Result<Value, Fail> {
         run_cmd(&self.opts(), &cmd)

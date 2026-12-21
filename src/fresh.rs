@@ -49,7 +49,8 @@ pub fn db_path(repo: &Repo, opts: &Opts) -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    repo.git_dir.join("aigraph").join("index.db")
+    // The schema is in the name: a session still running an older aigraph keeps its own.
+    repo.git_dir.join("aigraph").join(format!("index-{}.db", crate::store::SCHEMA_VERSION))
 }
 
 pub fn open_repo(opts: &Opts) -> Res<Repo> {
@@ -64,7 +65,7 @@ pub struct Drift {
     /// Indexed-language files whose content changed, appeared or disappeared.
     pub changed: Vec<String>,
     /// Files whose stat moved but content did not (stat cache refresh only).
-    pub touched: usize,
+    pub touched: Vec<String>,
     /// A fresh listing, when directory mtimes said the file set may have changed.
     pub listing: Option<Vec<String>>,
     pub dirs_moved: bool,
@@ -73,6 +74,12 @@ pub struct Drift {
 impl Drift {
     pub fn is_fresh(&self) -> bool {
         !self.head_changed && self.changed.is_empty()
+    }
+
+    /// What an update has to do: the file list, and the only files it has to look at.
+    pub fn plan(self) -> (Listing, Vec<String>) {
+        let look = self.changed.into_iter().chain(self.touched).collect();
+        (self.listing.map(Listing::Given).unwrap_or(Listing::Stored), look)
     }
 }
 
@@ -136,7 +143,7 @@ pub fn drift(repo: &Repo, store: &Store, stamp: &Stamp) -> Res<Drift> {
         if real {
             d.changed.push(p);
         } else {
-            d.touched += 1;
+            d.touched.push(p);
         }
     }
     lap("file stats");
@@ -235,7 +242,7 @@ pub fn create(repo: &Repo, path: &std::path::Path, opts: &Opts) -> Res<(Store, R
     if let Some(org) = &opts.org {
         store::set_meta(&st.conn, "org_id", org)?;
     }
-    let rep = index::update(repo, &mut st, Listing::Discover, true, opts.extractors)?;
+    let rep = index::update(repo, &mut st, Listing::Discover, None, true, opts.extractors)?;
     Ok((st, rep))
 }
 
@@ -257,10 +264,10 @@ pub fn ready(opts: &Opts) -> Res<Ready> {
     check_org(&stamp, opts)?;
     let d = drift(&repo, &store, &stamp)?;
     if d.is_fresh() {
-        if !store.read_only && (d.touched > 0 || d.dirs_moved) {
+        if !store.read_only && (!d.touched.is_empty() || d.dirs_moved) {
             // Stat cache refresh only: content is identical, the stamp stays.
-            let listing = d.listing.map(Listing::Given).unwrap_or(Listing::Stored);
-            index::update(&repo, &mut store, listing, false, opts.extractors)?;
+            let (listing, look) = d.plan();
+            index::update(&repo, &mut store, listing, Some(&look), false, opts.extractors)?;
         }
         let stamp = store.stamp()?;
         return Ok(Ready { repo, store, stamp, fresh: true, updated: None });
@@ -269,8 +276,8 @@ pub fn ready(opts: &Opts) -> Res<Ready> {
         let why = if store.read_only { "index is stale and read-only" } else { "index is stale (--no-update)" };
         return Err(stale(Some(&stamp), &repo, Some(&d), why));
     }
-    let listing = d.listing.map(Listing::Given).unwrap_or(Listing::Stored);
-    let rep = index::update(&repo, &mut store, listing, false, opts.extractors)?;
+    let (listing, look) = d.plan();
+    let rep = index::update(&repo, &mut store, listing, Some(&look), false, opts.extractors)?;
     let stamp = store.stamp()?;
     Ok(Ready { repo, store, stamp, fresh: true, updated: Some(rep) })
 }
