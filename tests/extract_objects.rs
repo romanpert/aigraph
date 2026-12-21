@@ -77,9 +77,9 @@ fn keys_strings_numbers_accessors_and_duplicates() {
 #[test]
 fn export_default_object_is_the_default_symbol() {
     let o = out(TS, "export default {\n  setup() { init(); },\n};\n");
-    has(&o, "sym Variable default 1-3 parent=- exported sig=\"export default {\"");
-    has(&o, "sym Method default.setup 2-2 parent=default exported sig=\"setup() { init(); }\"");
-    has(&o, "ref Call init recv=- from=default.setup line=2");
+    has(&o, "sym Variable (default) 1-3 parent=- exported sig=\"export default {\"");
+    has(&o, "sym Method (default).setup 2-2 parent=(default) exported sig=\"setup() { init(); }\"");
+    has(&o, "ref Call init recv=- from=(default).setup line=2");
 }
 
 #[test]
@@ -94,8 +94,8 @@ export default defineY({ run() {} });
     has(&o, "sym Method useStore.inc 2-2 parent=useStore exported sig=\"inc: () => set(bump)\"");
     has(&o, "sym Variable defineX() 4-4 parent=- sig=\"defineX({ setup() { go(); } })\"");
     has(&o, "sym Method defineX().setup 4-4 parent=defineX() sig=\"setup() { go(); }\"");
-    has(&o, "sym Variable default 5-5 parent=- exported sig=\"export default defineY({ run() {} });\"");
-    has(&o, "sym Method default.run 5-5 parent=default exported sig=\"run() {}\"");
+    has(&o, "sym Variable (default) 5-5 parent=- exported sig=\"export default defineY({ run() {} });\"");
+    has(&o, "sym Method (default).run 5-5 parent=(default) exported sig=\"run() {}\"");
 }
 
 #[test]

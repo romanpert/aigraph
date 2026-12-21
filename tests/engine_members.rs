@@ -157,3 +157,12 @@ fn a_key_of_an_object_is_not_what_a_bare_name_guess_finds() {
     let files = [files[0], ("src/b.ts", "import { percent } from './a';\nexport function f(n) { return percent.format(n); }\n")];
     assert_eq!(real(&files, "format", "src/a.ts"), ["f:call:exact"]);
 }
+
+#[test]
+fn a_property_called_default_is_not_the_default_exported_object() {
+    let files = [
+        ("src/a.ts", "export default { run() {} };\n"),
+        ("src/b.ts", "export function f(o) { check(o.errors.default); }\n"),
+    ];
+    assert!(real(&files, "(default)", "src/a.ts").is_empty());
+}

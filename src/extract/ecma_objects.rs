@@ -3,6 +3,7 @@
 //! An object literal is a namespace when something names it: a module-level variable
 //! (`api`), `export default` (`default`), or a call it is passed to (`defineX()`; a call that
 //! is itself the variable's value uses the variable, as in `const useStore = create(…)`).
+//! `export default {…}` is `(default)`: a name no code can write, so no guess by name lands on it.
 //! Its functions become methods `api.list`; nested objects that hold functions become
 //! variables (`api.nested`), so `api.nested.del()` resolves one step at a time. Plain data
 //! makes no symbol. Qualnames are as long as the code nests, bounded by the two limits below.
@@ -130,7 +131,7 @@ impl<'a> Walker<'a> {
                 let i = sc.sym.filter(|&i| sc.kind == ScopeKind::Module && self.facts.symbols[i].kind == SymbolKind::Variable)?;
                 return Some(i);
             }
-            Owner::Default => ("default".to_string(), true),
+            Owner::Default => ("(default)".to_string(), true),
             Owner::Call(name) if !self.facts.is_test => (name, false),
             _ => return None,
         };

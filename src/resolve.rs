@@ -846,8 +846,8 @@ impl Ctx {
             for v in mem.values() {
                 for &s in v {
                     let k = self.syms[s].kind;
-                    // `export default { … }` is a variable named `default`.
-                    let object = k == SymbolKind::Variable && self.syms[s].name == "default";
+                    // `export default { … }` is a variable named `(default)`.
+                    let object = k == SymbolKind::Variable && self.syms[s].name == "(default)";
                     if self.syms[s].exported
                         && (object || matches!(k, SymbolKind::Component | SymbolKind::Function | SymbolKind::Class))
                     {
