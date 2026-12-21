@@ -14,6 +14,7 @@ pub enum Lang {
     TypeScript,
     Tsx,
     JavaScript,
+    Rust,
 }
 
 impl Lang {
@@ -25,6 +26,7 @@ impl Lang {
             "ts" | "mts" | "cts" => Some(Lang::TypeScript),
             "tsx" => Some(Lang::Tsx),
             "js" | "mjs" | "cjs" | "jsx" => Some(Lang::JavaScript),
+            "rs" => Some(Lang::Rust),
             _ => None,
         }
     }
@@ -34,6 +36,7 @@ impl Lang {
             Lang::TypeScript => "typescript",
             Lang::Tsx => "tsx",
             Lang::JavaScript => "javascript",
+            Lang::Rust => "rust",
         }
     }
 }
@@ -51,6 +54,8 @@ pub enum SymbolKind {
     Variable,
     /// A React component (function or class returning JSX).
     Component,
+    /// Rust `macro_rules!`: a namespace of its own (`json!` is not `json`).
+    Macro,
 }
 
 /// A definition. `qualname` is unique within its file: `Class.method`, `outer.inner`.

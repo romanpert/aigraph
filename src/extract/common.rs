@@ -30,6 +30,7 @@ pub fn language(lang: Lang) -> Language {
         Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
     }
 }
 
@@ -39,11 +40,12 @@ fn slot(lang: Lang) -> usize {
         Lang::TypeScript => 1,
         Lang::Tsx => 2,
         Lang::JavaScript => 3,
+        Lang::Rust => 4,
     }
 }
 
 thread_local! {
-    static PARSERS: RefCell<[Option<Parser>; 4]> = const { RefCell::new([None, None, None, None]) };
+    static PARSERS: RefCell<[Option<Parser>; 5]> = const { RefCell::new([None, None, None, None, None]) };
 }
 
 /// Why a file is not worth parsing (size, minified bundle): the `skipped` code.
@@ -182,7 +184,7 @@ pub fn collect_errors(root: Node, out: &mut Vec<(u32, String)>) {
     }
 }
 
-/// Test file by name or location (pytest, vitest/jest, playwright).
+/// Test file by name or location (pytest, vitest/jest, playwright, cargo).
 pub fn is_test_path(path: &str) -> bool {
     let p = path.replace('\\', "/");
     let mut parts = p.split('/').collect::<Vec<_>>();
@@ -197,6 +199,10 @@ pub fn is_test_path(path: &str) -> bool {
     if lower.ends_with(".py") || lower.ends_with(".pyi") {
         let stem = lower.trim_end_matches(".pyi").trim_end_matches(".py");
         return stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest";
+    }
+    if let Some(stem) = lower.strip_suffix(".rs") {
+        let named = matches!(stem, "test" | "tests") || stem.starts_with("test_");
+        return named || stem.ends_with("_test") || stem.ends_with("_tests") || parts.contains(&"benches");
     }
     // foo.test.ts, foo.spec.tsx, foo.test.mjs, foo.e2e.ts
     let mut segs = lower.split('.');

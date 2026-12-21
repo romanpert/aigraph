@@ -9,14 +9,21 @@ mod ecma_noise;
 mod ecma_refs;
 mod python;
 mod python_http;
+mod rust;
+pub(crate) mod rust_noise;
+mod rust_refs;
+mod rust_types;
+mod rust_use;
 
 pub use ecma::EcmaExtractor;
 pub use python::PythonExtractor;
+pub use rust::RustExtractor;
 
 static PYTHON: PythonExtractor = PythonExtractor;
 static TYPESCRIPT: EcmaExtractor = EcmaExtractor { lang: Lang::TypeScript };
 static TSX: EcmaExtractor = EcmaExtractor { lang: Lang::Tsx };
 static JAVASCRIPT: EcmaExtractor = EcmaExtractor { lang: Lang::JavaScript };
+static RUST: RustExtractor = RustExtractor;
 
 /// The extractor for a language, or `None` if not supported yet.
 pub fn for_lang(lang: Lang) -> Option<&'static dyn Extractor> {
@@ -25,6 +32,7 @@ pub fn for_lang(lang: Lang) -> Option<&'static dyn Extractor> {
         Lang::TypeScript => &TYPESCRIPT,
         Lang::Tsx => &TSX,
         Lang::JavaScript => &JAVASCRIPT,
+        Lang::Rust => &RUST,
     })
 }
 

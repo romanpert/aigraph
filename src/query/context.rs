@@ -74,8 +74,11 @@ pub fn run(conn: &Connection, root: &Path, s: &Sym, content: bool) -> Res<Value>
     routes.extend(routes_of(conn, s.id, "call")?);
     let tests: Vec<Value> = {
         let mut st = conn.prepare_cached(
-            "SELECT DISTINCT e.src_id FROM edges e JOIN symbols t ON t.id = e.src_id JOIN files f ON f.id = t.file_id
-             WHERE e.dst_id = ?1 AND f.is_test = 1 AND e.kind != 'imports'",
+            concat!(
+                "SELECT DISTINCT e.src_id FROM edges e JOIN symbols s ON s.id = e.src_id JOIN files f ON f.id = s.file_id
+                 WHERE e.dst_id = ?1 AND e.kind != 'imports' AND ",
+                super::is_test_sql!()
+            ),
         )?;
         let ids: Vec<i64> = st.query_map([s.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let mut v = Vec::new();

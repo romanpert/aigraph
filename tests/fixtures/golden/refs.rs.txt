@@ -1,0 +1,96 @@
+sym Variable MAX 3-3 parent=- sig="const MAX: usize = 3;"
+sym Class Runner 5-10 parent=- sig="struct Runner {"
+sym Function helper 12-14 parent=- sig="fn helper(n: usize) -> usize {"
+sym Method Runner.go 17-39 parent=- bases=["impl=Runner"] sig="fn go(&self, other: &Store, n: usize) -> Result<Kind, Fail> {"
+sym Method Runner.step 41-41 parent=- bases=["impl=Runner"] sig="fn step(&self) {}"
+sym Method Runner.make 42-42 parent=- bases=["impl=Runner"] sig="fn make() {}"
+sym Function kinds 45-53 parent=- sig="fn kinds(k: Kind) -> bool {"
+sym Function shadows 55-63 parent=- sig="fn shadows() {"
+sym Function generic 65-87 parent=- sig="fn generic<T: Loader, U>(t: &T, u: U, d: &dyn Loader, i: impl Loader) -> Vec<T>"
+sym Variable TABLE 89-89 parent=- sig="static TABLE: &[fn()] = &[first, paths::second];"
+sym Function macros 91-100 parent=- sig="fn macros(store: &Store) {"
+import local=open module=crate::store imported=open level=0 line=1
+import local=Store module=crate::store imported=Store level=0 line=1
+ref Reference Store recv=- from=Runner line=6
+ref Reference Store recv=- from=Runner line=7
+ref Reference Store recv=- from=Runner line=8
+ref Reference Store recv=- from=Runner.go line=17
+ref Reference Result recv=- from=Runner.go line=17
+ref Reference Kind recv=- from=Runner.go line=17
+ref Reference Fail recv=- from=Runner.go line=17
+ref Call step recv=self from=Runner.go line=18
+ref Call make recv=self from=Runner.go line=19
+ref Call save recv=Store. from=Runner.go line=20
+ref Call save recv=Store. from=Runner.go line=21
+ref Call save recv=Store. from=Runner.go line=24
+ref Call helper recv=- from=Runner.go line=25
+ref Call open recv=- from=Runner.go line=28
+ref Reference MAX recv=- from=Runner.go line=28
+ref Call run recv=crate.a. from=Runner.go line=29
+ref Reference Store recv=- from=Runner.go line=30
+ref Call new recv=Store. from=Runner.go line=30
+ref Reference Store recv=- from=Runner.go line=31
+ref Call open recv=Store. from=Runner.go line=31
+ref Call save recv=Store. from=Runner.go line=32
+ref Reference Store recv=- from=Runner.go line=33
+ref Call unknown recv=- from=Runner.go line=33
+ref Call save recv=Store. from=Runner.go line=34
+ref Reference helper_two recv=- from=Runner.go line=35
+ref Reference Row recv=- from=Runner.go line=35
+ref Reference nobody recv=- from=Runner.go line=36
+ref Call save recv=? from=Runner.go line=36
+ref Call thing recv=- from=Runner.go line=37
+ref Call save recv=? from=Runner.go line=37
+ref Reference Kind recv=- from=Runner.go line=38
+ref Reference Kind recv=- from=kinds line=45
+ref Reference Kind recv=- from=kinds line=47
+ref Call kinds recv=- from=kinds line=47
+ref Reference Kind recv=- from=kinds line=48
+ref Reference MAX recv=- from=kinds line=48
+ref Reference Fields recv=- from=kinds line=49
+ref Reference MAX recv=- from=kinds line=50
+ref Call check recv=- from=kinds line=51
+ref Call open recv=- from=shadows line=60
+ref Reference Loader recv=- from=generic line=65
+ref Reference Loader recv=- from=generic line=65
+ref Reference Loader recv=- from=generic line=65
+ref Reference Bound recv=- from=generic line=67
+ref Call load recv=Loader. from=generic line=69
+ref Call load recv=Loader. from=generic line=70
+ref Call load recv=Loader. from=generic line=71
+ref Call other recv=Bound. from=generic line=72
+ref Call build recv=Loader. from=generic line=73
+ref Reference Store recv=- from=generic line=74
+ref Reference Loader recv=- from=generic line=74
+ref Call load recv=Store. from=generic line=74
+ref Instantiate Wrapper recv=- from=generic line=75
+ref Instantiate Wrapper recv=paths. from=generic line=76
+ref Reference Row recv=- from=generic line=76
+ref Instantiate Row recv=- from=generic line=77
+ref Reference MAX recv=- from=generic line=77
+ref Call touch recv=Row. from=generic line=78
+ref Instantiate Row recv=paths. from=generic line=79
+ref Reference id recv=- from=generic line=79
+ref Call walk recv=- from=generic line=80
+ref Call visit recv=? from=generic line=81
+ref Call find recv=- from=generic line=83
+ref Call visit recv=? from=generic line=84
+ref Reference CALLBACK recv=- from=generic line=86
+ref Call visit recv=? from=generic line=86
+ref Reference first recv=- from=TABLE line=89
+ref Reference second recv=paths. from=TABLE line=89
+ref Reference Store recv=- from=macros line=91
+ref Call helper recv=- from=macros line=92
+ref Call save recv=Store. from=macros line=93
+ref Reference Store recv=- from=macros line=93
+ref Call new recv=Store. from=macros line=93
+ref Call helper recv=- from=macros line=94
+ref Call run recv=crate.a. from=macros line=94
+ref Call thing recv=- from=macros line=94
+ref Call save recv=? from=macros line=94
+ref Call shout recv=! from=macros line=95
+ref Call open recv=- from=macros line=95
+ref Call made recv=- from=macros line=95
+ref Call shout recv=crate.!. from=macros line=96
+ref Reference Kind recv=- from=macros line=97
+ref Reference Kind recv=- from=macros line=97

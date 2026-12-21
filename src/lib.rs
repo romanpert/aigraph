@@ -1,5 +1,6 @@
 //! aigraph: a code graph for agents. See docs/CONTRACT.md.
 pub mod cli;
+mod configs;
 pub mod error;
 pub mod extract;
 pub mod fresh;

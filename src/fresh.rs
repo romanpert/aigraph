@@ -182,6 +182,7 @@ pub fn drift(repo: &Repo, store: &Store, stamp: &Stamp) -> Res<Drift> {
         }
         d.listing = Some(listing);
     }
+    d.changed.extend(crate::configs::changed(&safe, conn, d.listing.as_deref())?);
     lap("done");
     d.changed.sort();
     d.changed.dedup();

@@ -6,7 +6,6 @@ use aigraph::cli::{run_cmd, Cmd};
 use aigraph::fresh::Opts;
 use engine_support::*;
 use rayon::prelude::*;
-use std::path::Path;
 
 /// xorshift: the same cases on every machine.
 struct Rng(u64);
@@ -186,33 +185,6 @@ fn edit(r: &mut Rng, path: &str, lines: &mut Vec<Line>, rare: bool) -> &'static 
             "unpad"
         }
     }
-}
-
-/// Everything resolution writes, by path and name.
-fn dump(db: &Path) -> Vec<String> {
-    let c = rusqlite::Connection::open(db).unwrap();
-    let mut out: Vec<String> = Vec::new();
-    for sql in [
-        "SELECT 'edge '||sf.path||':'||s.qualname||'@'||s.id||' '||e.kind||' '||df.path||':'||d.qualname||'@'||d.id||' '||e.confidence||' '||e.line||' '||ef.path||' '||(e.ref_id IS NOT NULL)
-         FROM edges e LEFT JOIN symbols s ON s.id=e.src_id LEFT JOIN files sf ON sf.id=s.file_id
-         LEFT JOIN symbols d ON d.id=e.dst_id LEFT JOIN files df ON df.id=d.file_id LEFT JOIN files ef ON ef.id=e.file_id",
-        "SELECT 'import '||f.path||' '||i.line||' '||i.local||' '||i.module||' '||COALESCE(i.imported,'-')||' -> '||COALESCE(t.path,'-')||' '||COALESCE(i.target_symbol_id,'-')
-         FROM imports i JOIN files f ON f.id=i.file_id LEFT JOIN files t ON t.id=i.target_file_id",
-        "SELECT 'symbol '||f.path||' '||s.id||' '||s.kind||' '||s.qualname||' '||s.start_line||' '||s.end_line||' '||COALESCE(s.parent_id,'-')||' '||s.signature||' '||s.exported||' '||s.bases
-         FROM symbols s JOIN files f ON f.id=s.file_id",
-        "SELECT 'ref '||f.path||' '||r.line||' '||r.kind||' '||r.name||' '||COALESCE(r.receiver,'-')||' '||r.from_symbol_id||' '||(SELECT COUNT(*) FROM edges e WHERE e.ref_id=r.id)
-         FROM refs r JOIN files f ON f.id=r.file_id",
-        "SELECT 'route '||f.path||' '||r.line||' '||r.side||' '||r.method||' '||r.path_raw||' '||r.symbol_id||' '||r.truncated||' '||COALESCE(p.path_norm,'-')
-         FROM routes r JOIN files f ON f.id=r.file_id LEFT JOIN route_paths p ON p.route_id=r.id",
-        "SELECT 'router '||f.path||' '||r.router||' '||COALESCE(r.included_into,'-')||' '||COALESCE(r.prefix,'-') FROM routers r JOIN files f ON f.id=r.file_id",
-        "SELECT 'fts '||s.id FROM symbols_fts x JOIN symbols s ON s.id=x.rowid",
-        "SELECT 'count '||key||' '||value FROM meta WHERE key LIKE 'count_%' OR key IN ('dirty_fingerprint','head_commit')",
-    ] {
-        let mut st = c.prepare(sql).unwrap();
-        out.extend(st.query_map([], |x| x.get::<_, Option<String>>(0)).unwrap().map(|x| x.unwrap().unwrap_or_else(|| format!("NULL in {sql}"))));
-    }
-    out.sort();
-    out
 }
 
 #[derive(Default, Debug)]

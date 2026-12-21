@@ -1,0 +1,47 @@
+sym Class Store 7-11 parent=- exported bases=["fmt.Display", "fmt.Debug"] doc="A store of rows." sig="pub struct Store<T> {"
+sym Class Unit 13-13 parent=- exported bases=["Marker"] sig="pub(crate) struct Unit;"
+sym Class Pair 14-14 parent=- sig="struct Pair(Kind, u32);"
+sym Class Bits 16-19 parent=- sig="union Bits {"
+sym Enum Kind 22-25 parent=- exported doc="Block doc." sig="pub enum Kind {"
+sym TypeAlias Rows 27-27 parent=- exported sig="pub type Rows = Vec<Kind>;"
+sym Variable LIMIT 28-28 parent=- exported sig="pub const LIMIT: usize = 10;"
+sym Variable COUNT 29-29 parent=- sig="static mut COUNT: u32 = 0;"
+sym Interface Loader 31-39 parent=- exported bases=["Send"] sig="pub trait Loader: Send {"
+sym Variable Loader.NAME 32-32 parent=Loader exported sig="const NAME: &'static str;"
+sym Method Loader.load 34-34 parent=Loader exported sig="fn load(&self, path: &str) -> Self::Out;"
+sym Method Loader.twice 36-38 parent=Loader exported doc="Has a body." sig="fn twice(&self) {"
+sym Variable Store.EMPTY 42-42 parent=- exported bases=["impl=Store"] sig="pub const EMPTY: usize = 0;"
+sym Method Store.new 45-49 parent=- exported bases=["impl=Store"] doc="Makes one." sig="pub fn new(limit: usize) -> Self {"
+sym Function Store.new.inner 46-46 parent=Store.new sig="fn inner() {}"
+sym Method Store.len 51-53 parent=- bases=["impl=Store"] sig="fn len(&self) -> usize {"
+sym Method Store.only_u8 57-57 parent=- bases=["impl=Store"] sig="fn only_u8(&self) {}"
+sym Method Store.fmt 61-63 parent=- exported bases=["impl=Store", "fmt.Display.fmt"] sig="fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {"
+sym Method Store.fmt#2 67-69 parent=- exported bases=["impl=Store", "fmt.Debug.fmt"] sig="fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {"
+sym Variable Far.NAME 73-73 parent=- exported bases=["impl=super.other.Far", "Loader.NAME"] sig="const NAME: &'static str = \"far\";"
+sym Method Far.load 75-77 parent=- exported bases=["impl=super.other.Far", "Loader.load"] sig="fn load(&self, _: &str) -> Kind {"
+sym Macro shout 82-87 parent=- exported sig="macro_rules! shout {"
+sym Function from_c 90-90 parent=- sig="fn from_c(x: u32) -> u32;"
+sym Module nested 93-101 parent=- exported sig="pub mod nested {"
+sym Class nested.Deep 94-94 parent=nested exported sig="pub struct Deep;"
+sym Method nested.Deep.go 96-96 parent=nested exported bases=["impl=Deep"] sig="pub fn go(&self) {}"
+sym Module nested.more 98-100 parent=nested exported sig="pub mod more {"
+sym Function nested.more.leaf 99-99 parent=nested.more exported sig="pub fn leaf() {}"
+sym Function type 103-103 parent=- exported sig="pub fn r#type() {}"
+sym Module tests 105-113 parent=- sig="mod tests {"
+sym Function tests.works 109-112 parent=tests sig="fn works() {"
+import local=fmt module=std imported=fmt level=0 line=2
+ref Reference Kind recv=- from=Pair line=14
+ref Reference Kind recv=- from=Kind line=24
+ref Reference Kind recv=- from=Rows line=27
+ref Call load recv=self from=Loader.twice line=37
+ref Call inner recv=- from=Store.new line=47
+ref Instantiate Store recv=- from=Store.new line=48
+ref Call len recv=self from=Store.fmt line=62
+ref Reference Loader recv=- from=- line=72
+ref Reference Far recv=super.other. from=- line=72
+ref Reference Kind recv=- from=- line=74
+ref Reference Kind recv=- from=Far.load line=75
+ref Reference Kind recv=- from=Far.load line=76
+ref Reference Store recv=- from=tests.works line=111
+ref Call new recv=Store. from=tests.works line=111
+ref Call len recv=Store. from=tests.works line=111
