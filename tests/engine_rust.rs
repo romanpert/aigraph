@@ -449,3 +449,17 @@ fn an_edit_to_tsconfig_alone_is_seen() {
     context(&r, "go");
     assert_eq!(from(&r, "web/user.ts:go"), ["web/b/x.ts:hit call exact"]);
 }
+
+#[test]
+fn a_file_with_code_and_inline_tests_counts_on_both_sides_of_the_risk() {
+    let mut files = vec![("src/lib.rs".to_string(), (0..11).map(|i| format!("mod m{i};\n")).collect::<String>() + "pub fn core() {}\n")];
+    for i in 0..11 {
+        let code = "use crate::core;\npub fn go() { core(); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { crate::core(); }\n}\n";
+        files.push((format!("src/m{i}.rs"), code.into()));
+    }
+    let r = repo(&files.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect::<Vec<_>>());
+    let v = run(&r, Cmd::Impact { name: "core".into(), file: None, direction: Direction::Upstream, depth: 1 });
+    assert_eq!((v["upstream_symbols"].as_u64(), v["test_files"].as_u64(), v["files"].as_u64()), (Some(11), Some(11), Some(11)), "{v}");
+    // 11 callers + 11 files with tests = HIGH, and production code in more than 10 files.
+    assert_eq!(v["risk"], "CRITICAL");
+}
