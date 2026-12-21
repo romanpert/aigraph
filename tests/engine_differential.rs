@@ -114,9 +114,9 @@ fn common(r: &mut Rng, path: &str) -> String {
         13 if py => match r.below(3) {
             0 => format!("router {} prefix=/{}", r.pick(&["r", "s"]), r.pick(&["p", "q"])),
             1 => format!("router {} into={} prefix=/{}", r.pick(&["r", "a.r", "b.s"]), r.pick(&["r", "s"]), r.pick(&["p", "q"])),
-            _ => format!("route serve GET /{} router={}{} line=#", r.pick(&["u", "v", "u/{id}"]), r.pick(&["r", "s"]), from(r)),
+            _ => format!("route serve {} /{} router={}{} line=#", r.pick(&["GET", "GET", "WS", "ANY"]), r.pick(&["u", "v", "u/{id}"]), r.pick(&["r", "s"]), from(r)),
         },
-        13 => format!("route call GET /{}{} line=#", r.pick(&["u", "p/u", "q/v", "p/q/u", "u/7"]), from(r)),
+        13 => format!("route call {} /{}{} line=#", r.pick(&["GET", "GET", "WS", "ANY"]), r.pick(&["u", "p/u", "q/v", "p/q/u", "u/7"]), from(r)),
         14 => format!("all {} {}", r.pick(LOCALS), r.pick(FUNCS)),
         _ => format!("ref reference {} # recv={}", r.pick(&["K", "L", "f"]), r.pick(RECEIVERS)),
     }

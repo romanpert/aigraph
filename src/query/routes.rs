@@ -45,7 +45,7 @@ pub fn run(conn: &Connection, a: &Args) -> Res<Value> {
     let want_method = a.method.map(|m| m.to_ascii_uppercase());
     let keep = |path: &str, method: &str| {
         want_path.as_deref().is_none_or(|p| path.contains(p.trim_end_matches('/')))
-            && want_method.as_deref().is_none_or(|m| method == m || method == "ANY")
+            && want_method.as_deref().is_none_or(|m| method_ok(method, m))
     };
     let (serve, calls): (Vec<&R>, Vec<&R>) = rows.iter().partition(|r| r.side == "serve");
     let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();

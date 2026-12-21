@@ -14,7 +14,7 @@ use super::common::{
     join_qual, kind_table, language, line, parse, text, Qualnames, MAX_DEPTH, MAX_DISPLAY,
     skip_reason,
 };
-use super::ecma_http::{next_route_path, HTTP_VERBS};
+use super::ecma_http::{next_pages_path, next_route_path, HTTP_VERBS};
 use super::ecma_noise::*;
 use crate::model::{
     Extractor, FileFacts, Lang, RefKind, RouteFact, RouteSide, SymbolFact,
@@ -49,7 +49,9 @@ impl Extractor for EcmaExtractor {
             locals: Vec::new(),
             consts: HashMap::new(),
             has_jsx: Vec::new(),
-            next_path: next_route_path(path),
+            next_path: next_route_path(path).or_else(|| next_pages_path(path)),
+            next_pages: next_route_path(path).is_none() && next_pages_path(path).is_some(),
+            wrapped_default: Vec::new(),
             clause_exports: Vec::new(),
             depth_hit: false,
             tb: tables(self.lang),
@@ -181,6 +183,10 @@ pub(super) struct Walker<'a> {
     pub consts: HashMap<String, String>,
     has_jsx: Vec<bool>,
     next_path: Option<String>,
+    /// `next_path` is a Pages Router API file: the default export serves, as `ANY`.
+    pub next_pages: bool,
+    /// `export default wrap(handler)`: (name of the wrapped handler, line).
+    pub wrapped_default: Vec<(Option<String>, u32)>,
     /// `export { local as outer }` without a source: (local, outer, line).
     pub clause_exports: Vec<(String, String, u32)>,
     depth_hit: bool,
@@ -191,6 +197,21 @@ pub(super) struct Walker<'a> {
 }
 
 impl<'a> Walker<'a> {
+    /// The method an export serves in a Next.js route file: its name in the App Router, the
+    /// `default` handler (any method) in the Pages Router.
+    fn serve_method(&self, export: &str) -> Option<&'static str> {
+        if self.next_pages {
+            return (export == "default").then_some("ANY");
+        }
+        HTTP_VERBS.iter().find(|v| **v == export).copied()
+    }
+
+    pub(super) fn push_serve(&mut self, from: Option<usize>, method: &str, line: u32) {
+        let Some(path) = self.next_path.clone() else { return };
+        let method = method.into();
+        self.facts.routes.push(RouteFact { side: RouteSide::Serve, method, path, router: None, prefix_hint: None, from, line });
+    }
+
     fn finish(mut self) -> FileFacts {
         for (local, outer, l) in std::mem::take(&mut self.clause_exports) {
             let idx = self
@@ -202,19 +223,21 @@ impl<'a> Walker<'a> {
                 self.facts.symbols[i].exported = true;
             }
             self.facts.exports.get_or_insert_default().push(outer.clone());
-            if let Some(p) = &self.next_path {
-                if HTTP_VERBS.contains(&outer.as_str()) {
-                    self.facts.routes.push(RouteFact {
-                        side: RouteSide::Serve,
-                        method: outer,
-                        path: p.clone(),
-                        router: None,
-                        prefix_hint: None,
-                        from: idx,
-                        line: l,
-                    });
-                }
+            if let (Some(p), Some(method)) = (&self.next_path, self.serve_method(&outer)) {
+                self.facts.routes.push(RouteFact {
+                    side: RouteSide::Serve,
+                    method: method.into(),
+                    path: p.clone(),
+                    router: None,
+                    prefix_hint: None,
+                    from: idx,
+                    line: l,
+                });
             }
+        }
+        for (name, l) in std::mem::take(&mut self.wrapped_default) {
+            let idx = name.and_then(|n| self.facts.symbols.iter().position(|s| s.parent.is_none() && s.name == n));
+            self.push_serve(idx, "ANY", l);
         }
         for (i, s) in self.facts.symbols.iter_mut().enumerate() {
             if s.kind == SymbolKind::Function && is_capitalized(&s.name) && self.has_jsx[i] {
@@ -413,18 +436,8 @@ impl<'a> Walker<'a> {
             decorators,
         });
         self.has_jsx.push(false);
-        if exported && sc.kind == ScopeKind::Module && HTTP_VERBS.contains(&name) {
-            if let Some(p) = &self.next_path {
-                self.facts.routes.push(RouteFact {
-                    side: RouteSide::Serve,
-                    method: name.to_string(),
-                    path: p.clone(),
-                    router: None,
-                    prefix_hint: None,
-                    from: Some(idx),
-                    line: line(outer),
-                });
-            }
+        if let Some(method) = self.serve_method(name).filter(|_| exported && sc.kind == ScopeKind::Module) {
+            self.push_serve(Some(idx), method, line(outer));
         }
         idx
     }

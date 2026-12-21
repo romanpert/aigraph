@@ -1,0 +1,32 @@
+sym Variable router 5-5 parent=- exported sig="router = APIRouter(prefix=\"/api/v1\")"
+sym Function room 8-10 parent=- exported decorators=["router.websocket(\"/ws/{room}\")"] sig="async def room(ws):"
+sym Function live 13-15 parent=- exported decorators=["app.websocket(\"/live\")"] sig="async def live(ws):"
+sym Class Old 18-20 parent=- exported decorators=["router.websocket_route(\"/old\")"] sig="class Old:"
+sym Function feed 23-24 parent=- exported sig="async def feed(ws):"
+sym Function alias 27-28 parent=- exported sig="async def alias(ws):"
+sym Function plain 31-32 parent=- exported sig="async def plain(ws):"
+sym Function client 40-45 parent=- exported sig="async def client(session, base, url):"
+import local=websockets module=websockets imported=- level=0 line=1
+import local=APIRouter module=fastapi imported=APIRouter level=0 line=2
+import local=WebSocketRoute module=starlette.routing imported=WebSocketRoute level=0 line=3
+ref Instantiate APIRouter recv=- from=router line=5
+ref Reference feed recv=- from=- line=35
+ref Reference alias recv=- from=- line=36
+ref Reference plain recv=- from=- line=37
+ref Reference plain recv=- from=- line=37
+ref Call connect recv=websockets from=client line=41
+ref Call connect recv=websockets from=client line=42
+ref Call ws_connect recv=session from=client line=43
+ref Call connect recv=websockets from=client line=44
+ref Call connect recv=websockets from=client line=45
+route Serve WS /ws/{room} router=router prefix=/api/v1 from=room line=8
+route Serve WS /live router=app prefix=- from=live line=13
+route Serve WS /old router=router prefix=/api/v1 from=Old line=18
+route Serve WS /feed router=router prefix=/api/v1 from=feed line=35
+route Serve WS /alias router=app prefix=- from=alias line=36
+route Serve WS /plain router=- prefix=- from=plain line=37
+route Serve WS /anon router=- prefix=- from=plain line=37
+route Call WS /ws/42 router=- prefix=- from=client line=41
+route Call WS /ws/{url} router=- prefix=- from=client line=42
+route Call WS /api/v1/ws/{url} router=- prefix=- from=client line=43
+router router into=- prefix=/api/v1 line=5

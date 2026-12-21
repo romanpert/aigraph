@@ -3,11 +3,12 @@
 
 use tree_sitter::Node;
 
-use super::common::line;
+use super::common::{line, ws_path};
 use super::python::{is_pure, Walker, K};
 use crate::model::{ImportFact, RouteFact, RouteSide, RouterFact, SymbolKind};
 
-const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options", "api_route"];
+const ROUTE_METHODS: &[&str] =
+    &["get", "post", "put", "patch", "delete", "head", "options", "api_route", "websocket", "websocket_route"];
 
 impl<'a> Walker<'a> {
     /// Fill `prefix_hint` from routers defined in this file and bind
@@ -95,6 +96,9 @@ impl<'a> Walker<'a> {
 
     /// The verb, or `methods=[…]` for `api_route`/`add_api_route` (`ANY` when absent).
     fn methods(&mut self, args: Node<'a>, verb: &str) -> Vec<String> {
+        if verb.to_ascii_lowercase().contains("websocket") {
+            return vec!["WS".into()];
+        }
         if !matches!(verb, "api_route" | "add_api_route") {
             return vec![verb.to_ascii_uppercase()];
         }
@@ -153,24 +157,50 @@ impl<'a> Walker<'a> {
         self.facts.routers.push(RouterFact { router, included_into: recv, prefix, line: line(n) });
     }
 
-    /// `router.add_api_route("/x", handler, methods=["GET"])`.
-    pub fn add_api_route(&mut self, n: Node<'a>, args: Node<'a>, router: String, from: Option<usize>) -> bool {
+    /// `websockets.connect(url)` / `session.ws_connect(url)`: a `WS` call.
+    pub fn ws_client(&mut self, n: Node<'a>, name: &str, recv: Option<&str>, args: Option<Node<'a>>, from: Option<usize>) {
+        let websockets = name == "connect" && recv.is_some_and(|r| r.split('.').next() == Some("websockets"));
+        if !(websockets || name == "ws_connect") {
+            return;
+        }
+        let Some(args) = args else { return };
+        let (b, e) = self.kids(args);
+        let first = (b..e).map(|i| self.at(i)).find(|a| !matches!(self.k(*a), K::KeywordArg | K::Comment));
+        self.release(b);
+        let url = first.and_then(|a| self.str_or_const(a));
+        if let Some(path) = url.and_then(|u| ws_path(&u, "{")) {
+            let method = "WS".into();
+            self.facts.routes.push(RouteFact {
+                side: RouteSide::Call,
+                method,
+                path,
+                router: None,
+                prefix_hint: None,
+                from,
+                line: line(n),
+            });
+        }
+    }
+
+    /// `router.add_api_route("/x", handler, methods=["GET"])`, `add_websocket_route("/x", handler)`.
+    pub fn add_api_route(&mut self, n: Node<'a>, args: Node<'a>, router: String, from: Option<usize>, verb: &str) -> bool {
         let Some(path) = self.route_path(args) else { return false };
         let (b, e) = self.kids(args);
         let handler = (b..e)
             .map(|i| self.at(i))
             .filter(|a| !matches!(self.k(*a), K::KeywordArg | K::Comment))
             .nth(1)
+            .or_else(|| self.kwarg_node(args, "endpoint"))
             .filter(|h| self.k(*h) == K::Identifier)
             .map(|h| self.t(h).into_owned());
         self.release(b);
-        for method in self.methods(args, "add_api_route") {
+        for method in self.methods(args, verb) {
             let ri = self.facts.routes.len();
             self.facts.routes.push(RouteFact {
                 side: RouteSide::Serve,
                 method,
                 path: path.clone(),
-                router: Some(router.clone()),
+                router: (!router.is_empty()).then(|| router.clone()),
                 prefix_hint: None,
                 from,
                 line: line(n),

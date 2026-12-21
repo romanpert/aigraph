@@ -1701,8 +1701,9 @@ struct RouteRow {
     line: i64,
 }
 
+/// `ANY` is compatible with every method but `WS`: a socket is never a plain request.
 pub fn method_ok(a: &str, b: &str) -> bool {
-    a == b || a == "ANY" || b == "ANY"
+    a == b || (a == "ANY" && b != "WS") || (b == "ANY" && a != "WS")
 }
 
 /// Routes and router wiring as stored: `(file, router, included into, prefix)`.

@@ -12,7 +12,13 @@ impl<'a> Walker<'a> {
         let source = n.child_by_field_id(self.tb.f.source).and_then(|s| self.string_lit(s));
         if let Some(d) = n.child_by_field_id(self.tb.f.declaration) {
             match d.kind() {
-                "function_declaration" | "generator_function_declaration" => self.function_decl(d, n, true, sc, depth),
+                "function_declaration" | "generator_function_declaration" => {
+                    let first = self.facts.symbols.len();
+                    self.function_decl(d, n, true, sc, depth);
+                    if self.next_pages && self.is_default_export(n) && self.facts.symbols.len() > first {
+                        self.push_serve(Some(first), "ANY", line(n));
+                    }
+                }
                 "class_declaration" | "abstract_class_declaration" => self.class_decl(d, n, None, true, sc, depth),
                 "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
                     self.type_decl(d, n, true, sc, depth);
@@ -28,6 +34,10 @@ impl<'a> Walker<'a> {
                 "identifier" => {
                     let local = self.t(v).into_owned();
                     self.clause_exports.push((local, "default".into(), line(n)));
+                }
+                "call_expression" if self.next_pages => {
+                    self.wrapped_default.push((self.wrapped_handler(v, 0), line(n)));
+                    self.visit(v, sc, depth + 1);
                 }
                 "function_expression" | "function" | "arrow_function" | "generator_function" => {
                     let name = v.child_by_field_id(self.tb.f.name).map(|x| self.t(x).into_owned());
@@ -103,6 +113,24 @@ impl<'a> Walker<'a> {
                 });
             }
         }
+    }
+
+    fn is_default_export(&self, n: Node<'a>) -> bool {
+        let mut c = n.walk();
+        let found = n.children(&mut c).any(|ch| ch.kind() == "default");
+        found
+    }
+
+    /// The first identifier argument of `wrap(wrap2(handler), opts)`: the handler it wraps.
+    fn wrapped_handler(&self, call: Node<'a>, depth: u32) -> Option<String> {
+        let args = call.child_by_field_id(self.tb.f.arguments).filter(|_| depth < 4)?;
+        let mut c = args.walk();
+        let found = args.named_children(&mut c).find_map(|a| match a.kind() {
+            "identifier" => Some(self.t(a).into_owned()),
+            "call_expression" => self.wrapped_handler(a, depth + 1),
+            _ => None,
+        });
+        found
     }
 
     pub(super) fn name_or_str(&self, n: Node<'a>) -> String {

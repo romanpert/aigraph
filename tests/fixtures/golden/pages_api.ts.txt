@@ -1,0 +1,12 @@
+sym Function handler 4-11 parent=- sig="async function handler(req: NextApiRequest, res: NextApiResponse) {"
+sym Variable config 13-13 parent=- exported sig="export const config = { api: { bodyParser: false } };"
+import local=NextApiRequest module=next imported=NextApiRequest level=0 line=1
+import local=NextApiResponse module=next imported=NextApiResponse level=0 line=1
+import local=withAuth module=../../../lib/auth imported=withAuth level=0 line=2
+ref Reference NextApiRequest recv=- from=handler line=4
+ref Reference NextApiResponse recv=- from=handler line=4
+ref Call end recv=res.status() from=handler line=9
+ref Call status recv=res from=handler line=9
+ref Call withAuth recv=- from=- line=15
+ref Reference handler recv=- from=- line=15
+route Serve ANY /api/users/{id} router=- prefix=- from=handler line=15

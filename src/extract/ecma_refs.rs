@@ -81,6 +81,9 @@ impl<'a> Walker<'a> {
     pub(super) fn new_expr(&mut self, n: Node<'a>, sc: &Scope, depth: u32) {
         if let Some(c) = n.child_by_field_id(self.tb.f.constructor) {
             if let Some((name, recv)) = self.name_recv(c) {
+                if recv.is_none() {
+                    self.http_new(n, &name, n.child_by_field_id(self.tb.f.arguments), sc.sym);
+                }
                 let noise = recv.is_none() && NOISE_CALLS.contains(&name.as_str());
                 if !noise && !self.is_local(&name) {
                     self.push_ref(sc.sym, RefKind::Instantiate, name, recv, line(n));

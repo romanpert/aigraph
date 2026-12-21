@@ -127,3 +127,38 @@ fn an_http_edge_has_the_line_of_its_first_call() {
         v["callers"].as_array().unwrap().iter().filter(|c| c["kind"] == "http").map(|c| c["line"].as_i64().unwrap()).collect();
     assert_eq!(lines, [4]);
 }
+
+/// Handlers `h0`, `h1`... serving `(method, path)`; the handlers one `method` call reaches.
+fn reached_by(serves: &[(&str, &str)], method: &str) -> Vec<String> {
+    let r = TestRepo::new();
+    for (i, (m, p)) in serves.iter().enumerate() {
+        r.write(&format!("app/h{i}.ts"), &format!("def function h{i} 1 2\nroute serve {m} {p} from=h{i} line=1\n"));
+    }
+    r.write("web/x.ts", &format!("def function go 1 3\nroute call {method} /live/{{id}} from=go line=2\n#\n"));
+    r.commit("init");
+    let v = r.context("go").unwrap();
+    v["callees"].as_array().unwrap().iter().filter(|c| c["kind"] == "http").map(|c| c["symbol"]["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn a_websocket_call_reaches_only_a_websocket_route() {
+    let serves = [("GET", "/live/{id}"), ("WS", "/live/{id}"), ("ANY", "/live/{id}")];
+    assert_eq!(reached_by(&serves, "WS"), ["h1"]);
+    // Neither a plain GET nor an unknown method lands on the socket.
+    assert_eq!(reached_by(&serves, "GET"), ["h0", "h2"]);
+    assert_eq!(reached_by(&serves, "ANY"), ["h0", "h2"]);
+    assert_eq!(reached_by(&[("WS", "/live/{id}")], "ANY"), Vec::<String>::new());
+}
+
+#[test]
+fn routes_method_filter_keeps_sockets_apart() {
+    let r = TestRepo::new();
+    r.write("a.py", "def function ws 1 2\nroute serve WS /live from=ws line=1\ndef function any 3 4\nroute serve ANY /any from=any line=3\ndef function get 5 6\nroute serve GET /plain from=get line=5\n");
+    r.commit("init");
+    let paths = |m: &str| -> Vec<String> {
+        let v = r.run(Cmd::Routes { path: None, method: Some(m.into()) }).unwrap();
+        v["routes"].as_array().unwrap().iter().map(|x| x["path"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(paths("ws"), ["/live"]);
+    assert_eq!(paths("GET"), ["/any", "/plain"]);
+}

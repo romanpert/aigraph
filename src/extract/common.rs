@@ -182,6 +182,38 @@ pub fn collect_errors(root: Node, out: &mut Vec<(u32, String)>) {
     }
 }
 
+/// Path of a WebSocket URL: scheme and host dropped, a leading base placeholder too (`open` is
+/// `${` for templates, `{` for f-strings), the query cut. `None` when no literal path is left.
+pub fn ws_path(url: &str, open: &str) -> Option<String> {
+    let u = url.trim();
+    let rest = match u.find("://").filter(|&i| !u[..i].contains('/')) {
+        Some(i) => {
+            let r = &u[i + 3..];
+            &r[r.find('/')?..]
+        }
+        None => match u.strip_prefix(open) {
+            Some(r) => &r[r.find('}')? + 1..],
+            None => u,
+        },
+    };
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    (rest.starts_with('/') && has_text(rest)).then(|| rest.to_string())
+}
+
+/// Some alphanumeric text outside `{…}`.
+fn has_text(p: &str) -> bool {
+    let mut depth = 0u32;
+    for b in p.bytes() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && b.is_ascii_alphanumeric() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Test file by name or location (pytest, vitest/jest, playwright).
 pub fn is_test_path(path: &str) -> bool {
     let p = path.replace('\\', "/");

@@ -625,9 +625,16 @@ impl<'a> Walker<'a> {
                 self.include_router(n, args, recv);
                 return;
             }
-            let routed = name == "add_api_route"
-                && recv.as_deref().is_some_and(is_pure)
-                && args.is_some_and(|a| self.add_api_route(n, a, recv.clone().unwrap_or_default(), from));
+            self.ws_client(n, &name, recv.as_deref(), args, from);
+            let routed = match name.as_str() {
+                "add_api_route" | "add_websocket_route" | "add_api_websocket_route" => {
+                    recv.as_deref().is_some_and(is_pure)
+                        && args.is_some_and(|a| self.add_api_route(n, a, recv.clone().unwrap_or_default(), from, &name))
+                }
+                // `WebSocketRoute("/x", endpoint)` in a `routes=[…]` list: no router.
+                "WebSocketRoute" => args.is_some_and(|a| self.add_api_route(n, a, String::new(), from, &name)),
+                _ => false,
+            };
             if !routed && self.keep_call(&name, recv.as_deref()) {
                 let kind = if is_capitalized(&name) { RefKind::Instantiate } else { RefKind::Call };
                 self.push_ref(from, kind, name, recv, line(n));
