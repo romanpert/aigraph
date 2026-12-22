@@ -247,10 +247,16 @@ fn a_read_only_old_index_does_not_fail_the_command() {
     let mut p = std::fs::metadata(&old).unwrap().permissions();
     p.set_readonly(true);
     std::fs::set_permissions(&old, p.clone()).unwrap();
+    // Root writes a read-only file all the same: then the old index may go, as any other.
+    let can_write = std::fs::OpenOptions::new().write(true).open(&old).is_ok();
     let v = r.run(Cmd::Index { full: true });
-    #[allow(clippy::permissions_set_readonly_false)]
-    p.set_readonly(false);
-    std::fs::set_permissions(&old, p).unwrap();
+    if old.exists() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        std::fs::set_permissions(&old, p).unwrap();
+    }
     assert_eq!(v.unwrap()["index"]["fresh"], true);
-    assert!(Connection::open(&old).is_ok() && old.exists());
+    if !can_write {
+        assert!(Connection::open(&old).is_ok() && old.exists());
+    }
 }
