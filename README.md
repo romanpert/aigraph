@@ -70,7 +70,7 @@ For Claude Code, in `.mcp.json`:
   `cfg` variants (all are read as if active; two in one function resolve to the first). A call
   on a value returned from another file is a guess by name, or nothing.
 - The user's global git excludes file is not watched: after editing it, run `aigraph index`.
-- Tested on Windows; the 0.2.0 changes have not run on Linux yet.
+- Tested on Windows and on Linux (Debian, as a user and as root); not on macOS.
 
 ## Develop
 
