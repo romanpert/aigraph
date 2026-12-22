@@ -79,7 +79,7 @@ pub fn follow(root: &Root, conn: &Connection, t0: i64) -> Result<()> {
     let before = all.len();
     for p in read(conn)? {
         if let (false, Some(mut s)) = (all.contains_key(&p), look(root, &p, None)) {
-            if s.mtime >= t0 {
+            if !crate::index::is_settled(s.mtime, t0) {
                 s = Seen { mtime: 0, size: 0, sha: "-".into() };
             }
             all.insert(p, s);

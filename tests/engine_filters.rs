@@ -26,6 +26,12 @@ fn tick() {
     std::thread::sleep(Duration::from_millis(30));
 }
 
+/// Long enough for what is on disk to be taken as seen (`index::is_settled`): the next call
+/// does not list the repo again because it is young.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(2100));
+}
+
 fn mtime(p: &Path) -> SystemTime {
     std::fs::metadata(p).unwrap().modified().unwrap()
 }
@@ -175,6 +181,7 @@ fn a_hostile_pointer_is_harmless_and_never_hides_a_file() {
 fn an_untouched_file_under_a_clean_filter_is_not_a_change() {
     let r = filtered("*.dat filter=up\n*.py filter=up\n", &[("a.dat", "live\n"), ("b.py", "def function live 1 1\n")]);
     assert_eq!(r.git(&["show", "HEAD:a.dat"]), "kept\n", "the filter did run on commit");
+    settle();
     let v = r.detect(false);
     assert!(unmapped(&v).is_empty(), "{v}");
     assert!(changed(&v).is_empty(), "{v}");
@@ -184,6 +191,14 @@ fn an_untouched_file_under_a_clean_filter_is_not_a_change() {
     r.write("b.py", "def function live 1 1\n");
     let v = r.detect(false);
     assert!(unmapped(&v).is_empty() && changed(&v).is_empty(), "{v}");
+    // A new file has the repo listed again: what was proven stays, the attributes are the same.
+    r.write("new/n.md", "x\n");
+    assert_eq!(unmapped(&r.detect(false)), ["new/n.md:unsupported_extension"]);
+    // They change, and some time passes before the next call: it is not proven any more.
+    r.write(".gitattributes", "# none\n");
+    settle();
+    let v = r.detect(false);
+    assert!(unmapped(&v).contains(&"a.dat:unsupported_extension".to_string()), "{v}");
 }
 
 #[test]
@@ -209,18 +224,22 @@ fn a_staged_filtered_file_is_a_certain_change() {
 
 #[test]
 fn a_racily_clean_entry_proves_nothing() {
-    let edit = |index_after: Duration| {
+    let edit = |index_after: Duration, evil: bool| {
         let r = filtered("*.dat filter=up\n", &[("a.dat", "live\n")]);
         let file = r.root().join("a.dat");
         let t = mtime(&file);
-        r.write("a.dat", "evil\n");
-        set_mtime(&file, t); // edited within the same clock tick, at the same size
+        if evil {
+            r.write("a.dat", "evil\n");
+            set_mtime(&file, t); // edited within the same clock tick, at the same size
+        }
         set_mtime(&r.root().join(".git").join("index"), t + index_after);
         unmapped(&r.detect(false))
     };
-    assert_eq!(edit(Duration::ZERO), ["a.dat:filtered"]);
-    // The fixture is right: one step later git trusts the entry, and so does aigraph.
-    assert!(edit(Duration::from_micros(1)).is_empty());
+    assert_eq!(edit(Duration::ZERO, true), ["a.dat:filtered"]);
+    assert_eq!(edit(Duration::ZERO, false), ["a.dat:filtered"], "as young as the index: not trusted");
+    // The fixture is right: one step later git trusts the entry, and so does aigraph. (Not
+    // with the edit: on Unix setting the mtime moves the ctime, and then neither trusts it.)
+    assert!(edit(Duration::from_micros(1), false).is_empty());
 }
 
 #[test]
@@ -325,6 +344,7 @@ fn spawned(r: &TestRepo) -> Vec<String> {
 #[test]
 fn only_a_repo_with_filters_pays_for_them() {
     let plain = filtered("*.sh text eol=lf\n", &[("a.py", "x = 1\n"), ("n.md", "x\n")]);
+    settle();
     spawned(&plain); // builds the index
     assert_eq!(spawned(&plain), ["ls-tree"]);
     plain.write("n.md", "y\n");
@@ -333,10 +353,11 @@ fn only_a_repo_with_filters_pays_for_them() {
     // Git's index was written again and tracks the same files: that takes one look at them,
     // once, and no listing of the work tree.
     plain.git(&["add", "n.md"]);
-    std::thread::sleep(Duration::from_millis(1100));
+    settle();
     assert_eq!(spawned(&plain), ["ls-files", "ls-tree", "cat-file"]);
     assert_eq!(spawned(&plain), ["ls-tree", "cat-file"]);
     let with = filtered("*.dat filter=up\n", &[("a.dat", "live\n")]);
+    settle();
     assert_eq!(spawned(&with), ["ls-files", "ls-tree", "check-attr", "ls-files"]); // the first lists the repo
     assert_eq!(spawned(&with), ["ls-tree"], "a file proven unchanged stays proven");
 }

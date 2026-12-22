@@ -831,12 +831,13 @@ fn write(
     rep.ms.insert("write", t.elapsed().as_millis() as u64);
 
     if let Some(f) = &files {
-        write_dirs(&tx, repo, &paths, f.at)?;
-        write_git_index(&tx, f)?;
         // The attributes may be others now, and with them what git stores.
-        for t in ["files", "unmapped"] {
-            tx.execute(&format!("UPDATE {t} SET git_proven=NULL WHERE git_proven IS NOT NULL"), [])?;
+        if write_dirs(&tx, repo, &paths, f.at)? {
+            for t in ["files", "unmapped"] {
+                tx.execute(&format!("UPDATE {t} SET git_proven=NULL WHERE git_proven IS NOT NULL"), [])?;
+            }
         }
+        write_git_index(&tx, f)?;
     }
 
     let t = Instant::now();
@@ -888,7 +889,8 @@ fn remove_path(rows: &mut FileRows, path: &str, s: &Stored, names: &mut HashSet<
 /// the directory's mtime, which is how the gate notices new files without listing. With them,
 /// the files that say what is ignored and what is converted, even if git ignores those.
 /// What was modified after the listing started is stored as 0 (re-checked next time).
-fn write_dirs(tx: &Transaction, repo: &Repo, paths: &[String], t0_ns: i64) -> Result<()> {
+/// Returns whether an attributes file may have changed.
+fn write_dirs(tx: &Transaction, repo: &Repo, paths: &[String], t0_ns: i64) -> Result<bool> {
     let mut dirs: HashSet<&str> = HashSet::new();
     dirs.insert("");
     for p in paths {
@@ -901,7 +903,7 @@ fn write_dirs(tx: &Transaction, repo: &Repo, paths: &[String], t0_ns: i64) -> Re
         }
     }
     let dirs: Vec<&str> = dirs.into_iter().collect();
-    let settled = |m: i64| if m >= t0_ns { 0 } else { m };
+    let settled = |m: i64| if is_settled(m, t0_ns) { m } else { 0 };
     let mut stats: Vec<(String, i64)> = dirs
         .par_iter()
         .flat_map_iter(|d| {
@@ -912,15 +914,33 @@ fn write_dirs(tx: &Transaction, repo: &Repo, paths: &[String], t0_ns: i64) -> Re
         })
         .collect();
     stats.extend(repo.info_files().iter().map(|p| (p.to_string_lossy().into_owned(), settled(mtime_of(p)))));
+    let attributes = |rows: Vec<(String, i64)>| -> BTreeMap<String, i64> {
+        rows.into_iter().filter(|r| r.0.ends_with("attributes")).collect()
+    };
+    let was = attributes(
+        tx.prepare("SELECT path, mtime_ns FROM dirs")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?,
+    );
+    let now = attributes(stats.clone());
+    // A 0 is "not known": it counts as a change.
+    let moved = was != now || now.values().any(|&m| m == 0);
     tx.execute("DELETE FROM dirs", [])?;
     let mut ins = tx.prepare_cached("INSERT INTO dirs(path, mtime_ns) VALUES(?1,?2)")?;
     for (d, m) in stats {
         ins.execute(params![d, m])?;
     }
-    Ok(())
+    Ok(moved)
 }
 
 pub const NO_FILE: i64 = -1;
+
+/// File systems stamp files from a coarser clock than ours (Linux: up to a tick, ~10 ms), and
+/// a network share from the server's: an mtime a little before `at` may still be after it.
+const CLOCK_SLACK: i64 = 2_000_000_000;
+
+/// Was a file last written well before `at`, so that a later write must show in its mtime?
+pub fn is_settled(mtime: i64, at: i64) -> bool {
+    mtime < at.saturating_sub(CLOCK_SLACK)
+}
 
 pub fn mtime_of(p: &Path) -> i64 {
     let quick = crate::quick_stat::quick_stat(p).map(|s| s.0);
@@ -929,7 +949,7 @@ pub fn mtime_of(p: &Path) -> i64 {
 
 /// Git's index as it was when the files were listed: `mtime size tracked`.
 fn write_git_index(conn: &rusqlite::Connection, f: &Files) -> Result<()> {
-    let mtime = if f.index.0 >= f.at { 0 } else { f.index.0 };
+    let mtime = if is_settled(f.index.0, f.at) { f.index.0 } else { 0 };
     store::set_meta(conn, "git_index", &format!("{mtime} {} {}", f.index.1, f.tracked))
 }
 
@@ -996,5 +1016,19 @@ mod tests {
         assert_eq!(module_name("a/b/__init__.py"), "b");
         assert_eq!(module_name("src/index.tsx"), "src");
         assert_eq!((module_name("src/a/mod.rs"), module_name("src/lib.rs")), ("a".into(), "lib".into()));
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn a_write_just_before_the_listing_is_not_taken_as_seen() {
+        let at = 10_000_000_000;
+        assert!(!is_settled(at - 10_000_000, at), "one tick of a coarse clock before");
+        assert!(!is_settled(at - 1_999_999_999, at) && !is_settled(at - 2_000_000_000, at));
+        assert!(is_settled(at - 2_000_000_001, at));
+        assert!(!is_settled(at + 1, at) && !is_settled(0, i64::MIN));
     }
 }

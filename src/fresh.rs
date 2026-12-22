@@ -202,7 +202,7 @@ fn other_files_tracked(repo: &Repo, store: &Store, d: &mut Drift) -> Res<bool> {
         return Ok(true);
     }
     // Written a moment ago, it may be written again without looking different.
-    let settled = index::now_ns() - mtime > 1_000_000_000;
+    let settled = index::is_settled(mtime, index::now_ns());
     d.git_index = settled.then(|| now + &tracked);
     Ok(false)
 }

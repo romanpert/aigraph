@@ -246,7 +246,7 @@ fn an_index_git_writes_again_does_not_list_the_repo_every_time() {
     r.index();
     r.write("a.py", "def function changed 1 1\n");
     r.git(&["add", "a.py"]);
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::thread::sleep(std::time::Duration::from_millis(2100));
     let line = || rusqlite::Connection::open(r.db()).unwrap().query_row("SELECT value FROM meta WHERE key='git_index'", [], |r| r.get::<_, String>(0)).unwrap();
     let before = line();
     r.run(query_cmd()).unwrap();
